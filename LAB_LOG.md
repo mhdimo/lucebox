@@ -118,3 +118,15 @@ Hardware: `lucebox10` (Lucebox Zero 495)
 | **Mistral 5 Nano 95B-A7B** | `nemochonk-r9700-strix` (Asymmetric TP + MTP) | **128.2 tok/s** | **77.2 tok/s** | 191 ms | 8 s | ~4.5 GiB | 8.5 ms / 16.4 ms | **1.3 ms (8%)** | 13.0 ms (93%) |
 | **Qwen 3.8 Flash-Next** | `qwen-next-r9700-strix` (Hot/Cold EP + MTP) | **70.8 tok/s** | **58.6 tok/s** | 317 ms | 15 s | **~21.4 GiB** | **17.3–32.2 ms / 32–51 ms** | **12.3 ms (39%) at `T=3`** | 16.8 ms (90%) |
 | **DeepSeek V4.1 Flash** | `luceds41-128g` (Hot/Cold + Router Bias + DSpark) | **53.3 tok/s** | **33.0 tok/s** | 987 ms | 155 s | ~6.1 GiB | 23.7 ms / 50.9 ms | **10.7 ms (21%)** | 29.5 ms (93%) |
+
+---
+
+## Task 4 — Toy Model Findings (`server/scripts/hma/toy_model/`)
+
+- Built and ran `server/scripts/hma/toy_model/toy_two_walls.py` ($E=64$, top-6 + gated shared expert, 25% Prose-calibrated hot / 75% cold, unseen Code/Math specialist subspace).
+- **Wall 1 confirmed analytically & empirically:** $\mathbb{E}[|U_{\text{cold}}(B)|] = \sum_{e \notin \mathcal{H}} (1 - (1 - q_e)^B)$ matched simulation to within 0.01–0.02 across all $\lambda$ (`85.7%` hit rate still yielded `4.08` distinct cold experts/layer at `B=5`, stalling `99.0%` of layers; correlated batches `corr=0.65` still yielded `3.40`).
+- **Wall 2 confirmed:** Pushing static $\lambda$ high enough to cut `B=5` slow work by >80% drove unseen Code/Math KL to `0.227 -> 1.070` (`-2.1% -> -7.6%` top-1 drop).
+- **Key algorithmic discoveries carried directly into Qwen 3.8 Flash-Next (Tasks 1–3):**
+  1. **Confidence Gate ($\theta_l$) + Speculative Batch-Union Cold Cap ($C_l$)** cuts slow-memory work by **83%** on both `B=1` and `B=5` while cutting unseen Code/Math KL by **3.7×** (`0.2272 -> 0.0615`) and L2 by **56%** (`0.0688 -> 0.0303`) vs. static $\lambda$.
+  2. **Hot-only drop-mass compensation ($\beta_l$)** strictly beats naive full weight renormalization (which blew up OOD L2 by +76%) and works synergistically with **scale-invariant $O(1)$-VRAM shared-expert ridge absorption** (`W_down_sh`).
+  3. **Negative ablations ruled out early:** Naive cold-expert weight merging (`28.6%` Code acc) and statically forcing specialist layers cold-free (`4.4%` Code acc) both fail under domain shift.

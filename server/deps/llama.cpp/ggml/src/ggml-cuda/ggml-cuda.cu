@@ -12299,6 +12299,34 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
+static ggml_backend_event_t ggml_backend_cuda_device_event_new_timed(ggml_backend_dev_t dev) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED(dev);
+    return nullptr;
+#else
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *)dev->context;
+    ggml_cuda_set_device(dev_ctx->device);
+    cudaEvent_t event;
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, 0));
+    return new ggml_backend_event {
+        /* .device = */ dev,
+        /* .context = */ event,
+    };
+#endif
+}
+
+static float ggml_backend_cuda_device_event_elapsed_ms(ggml_backend_dev_t dev, ggml_backend_event_t start, ggml_backend_event_t end) {
+    GGML_UNUSED(dev);
+    if (!start || !end) return -1.0f;
+    float ms = -1.0f;
+    #if defined(GGML_USE_HIP)
+    hipError_t err = hipEventElapsedTime(&ms, (hipEvent_t)start->context, (hipEvent_t)end->context);
+#else
+    cudaError_t err = cudaEventElapsedTime(&ms, (cudaEvent_t)start->context, (cudaEvent_t)end->context);
+#endif
+    return err == cudaSuccess ? ms : -1.0f;
+}
+
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,
@@ -12315,6 +12343,8 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_new               = */ ggml_backend_cuda_device_event_new,
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
+    /* .event_new_timed         = */ ggml_backend_cuda_device_event_new_timed,
+    /* .event_elapsed_ms        = */ ggml_backend_cuda_device_event_elapsed_ms,
 };
 
 // backend reg

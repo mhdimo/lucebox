@@ -565,6 +565,20 @@ ggml_backend_event_t ggml_backend_event_new(ggml_backend_dev_t device) {
     return device->iface.event_new(device);
 }
 
+ggml_backend_event_t ggml_backend_event_new_timed(ggml_backend_dev_t device) {
+    if (device == NULL || device->iface.event_new_timed == NULL) {
+        return NULL;
+    }
+    return device->iface.event_new_timed(device);
+}
+
+float ggml_backend_event_elapsed_ms(ggml_backend_event_t start, ggml_backend_event_t end) {
+    if (start == NULL || end == NULL || start->device != end->device || start->device->iface.event_elapsed_ms == NULL) {
+        return -1.0f;
+    }
+    return start->device->iface.event_elapsed_ms(start->device, start, end);
+}
+
 void ggml_backend_event_free(ggml_backend_event_t event) {
     if (event == NULL) {
         return;
@@ -2422,11 +2436,93 @@ ggml_backend_sched_begin_profile(ggml_backend_sched_t sched) {
     return ggml_backend_sched_profile_clock::now();
 }
 
+
+namespace {
+
+struct SplitTimelineRec {
+    int backend_id = -1;
+    int copy_src_backend_id = -1;
+    int layer_min = -1;
+    int layer_max = -1;
+    int n_nodes = 0;
+    size_t copy_bytes = 0;
+    int first_op = 0;
+    int last_op = 0;
+    bool has_mmid = false;
+    ggml_backend_event_t ev_copy_start = nullptr;
+    ggml_backend_event_t ev_copy_end = nullptr;
+    ggml_backend_event_t ev_comp_start = nullptr;
+    ggml_backend_event_t ev_comp_end = nullptr;
+};
+
+static int parse_blk_layer(const char * name) {
+    if (!name || !name[0]) return -1;
+    const char * p = strstr(name, "blk.");
+    if (!p) return -1;
+    p += 4;
+    if (*p < '0' || *p > '9') return -1;
+    int val = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10 + (*p - '0');
+        ++p;
+    }
+    return (*p == '.') ? val : -1;
+}
+
+static void extract_split_layer_range(const struct ggml_cgraph & g, int & lmin, int & lmax, bool & has_mmid) {
+    lmin = 1000000;
+    lmax = -1;
+    has_mmid = false;
+    for (int j = 0; j < g.n_nodes; ++j) {
+        const struct ggml_tensor * t = g.nodes[j];
+        if (!t) continue;
+        if (t->op == GGML_OP_MUL_MAT_ID) has_mmid = true;
+        int l = parse_blk_layer(t->name);
+        if (l >= 0) { if (l < lmin) lmin = l; if (l > lmax) lmax = l; }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (!t->src[s]) continue;
+            l = parse_blk_layer(t->src[s]->name);
+            if (l >= 0) { if (l < lmin) lmin = l; if (l > lmax) lmax = l; }
+            if (t->src[s]->view_src) {
+                l = parse_blk_layer(t->src[s]->view_src->name);
+                if (l >= 0) { if (l < lmin) lmin = l; if (l > lmax) lmax = l; }
+            }
+        }
+    }
+    if (lmax < 0) lmin = -1;
+}
+
+} // namespace
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     const auto profile_loop_start = ggml_backend_sched_begin_profile(sched);
+
+    static const char * timeline_path = getenv("LUCE_SPLIT_TIMELINE");
+    static int timeline_step_counter = 0;
+    bool timeline_on = false;
+    int timeline_step_id = -1;
+    ggml_backend_event_t tl_t0[GGML_SCHED_MAX_BACKENDS] = {};
+    std::vector<SplitTimelineRec> tl_recs;
+    std::chrono::steady_clock::time_point tl_wall_start{};
+    if (timeline_path && timeline_path[0] && sched->n_splits >= 10) {
+        const int cur = ++timeline_step_counter;
+        if (cur >= 15 && cur < 25) {
+            timeline_on = true;
+            timeline_step_id = cur;
+            tl_recs.resize((size_t) sched->n_splits);
+            for (int b = 0; b < sched->n_backends; ++b) {
+                ggml_backend_synchronize(sched->backends[b]);
+                tl_t0[b] = ggml_backend_event_new_timed(sched->backends[b]->device);
+            }
+            tl_wall_start = std::chrono::steady_clock::now();
+            for (int b = 0; b < sched->n_backends; ++b) {
+                if (tl_t0[b]) ggml_backend_event_record(tl_t0[b], sched->backends[b]);
+            }
+        }
+    }
 
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
@@ -2477,6 +2573,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             copy_destinations_ready[split_backend_id],
             batch_staging_cursors, pending_split_events};
         bool copied_from[GGML_SCHED_MAX_BACKENDS] = {};   // backends whose streams this split's input copies use
+
+        if (timeline_on) {
+            SplitTimelineRec & rec = tl_recs[(size_t) split_id];
+            rec.backend_id = split_backend_id;
+            rec.n_nodes = split->graph.n_nodes;
+            if (split->graph.n_nodes > 0) {
+                rec.first_op = (int) split->graph.nodes[0]->op;
+                rec.last_op = (int) split->graph.nodes[split->graph.n_nodes - 1]->op;
+            }
+            extract_split_layer_range(split->graph, rec.layer_min, rec.layer_max, rec.has_mmid);
+            for (int ii = 0; ii < split->n_inputs; ++ii) {
+                struct ggml_tensor * inp = split->inputs[ii];
+                if (inp && !(inp->flags & GGML_TENSOR_FLAG_INPUT)) {
+                    rec.copy_bytes += ggml_nbytes(inp);
+                    if (rec.copy_src_backend_id < 0) {
+                        ggml_backend_t ib = ggml_backend_sched_get_tensor_backend(sched, inp);
+                        int ibid = ggml_backend_sched_backend_id(sched, ib);
+                        if (ibid >= 0 && tl_t0[ibid]) {
+                            rec.copy_src_backend_id = ibid;
+                            rec.ev_copy_start = ggml_backend_event_new_timed(sched->backends[ibid]->device);
+                            if (rec.ev_copy_start) ggml_backend_event_record(rec.ev_copy_start, sched->backends[ibid]);
+                        }
+                    }
+                }
+            }
+        }
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2639,11 +2761,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // enqueue all H2D transfers immediately before the consumer graph.
         copy_state.flush_staged();
 
+        if (timeline_on) {
+            SplitTimelineRec & rec = tl_recs[(size_t) split_id];
+            if (rec.copy_src_backend_id >= 0 && rec.ev_copy_start) {
+                rec.ev_copy_end = ggml_backend_event_new_timed(sched->backends[rec.copy_src_backend_id]->device);
+                if (rec.ev_copy_end) ggml_backend_event_record(rec.ev_copy_end, sched->backends[rec.copy_src_backend_id]);
+            }
+            if (tl_t0[split_backend_id]) {
+                rec.ev_comp_start = ggml_backend_event_new_timed(split_backend->device);
+                if (rec.ev_comp_start) ggml_backend_event_record(rec.ev_comp_start, split_backend);
+            }
+        }
+
         if (!sched->callback_eval) {
             const auto submit_start = sched->profile.active
                 ? ggml_backend_sched_profile_clock::now()
                 : ggml_backend_sched_profile_clock::time_point{};
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (timeline_on && tl_t0[split_backend_id]) {
+                SplitTimelineRec & rec = tl_recs[(size_t) split_id];
+                rec.ev_comp_end = ggml_backend_event_new_timed(split_backend->device);
+                if (rec.ev_comp_end) ggml_backend_event_record(rec.ev_comp_end, split_backend);
+            }
             if (sched->profile.active) {
                 sched->profile.compute_submit_us +=
                     ggml_backend_sched_elapsed_us(
@@ -2722,6 +2861,47 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         sched->profile.loop_us = ggml_backend_sched_elapsed_us(
             profile_loop_start,
             ggml_backend_sched_profile_clock::now());
+    }
+
+    if (timeline_on) {
+        for (int b = 0; b < sched->n_backends; ++b) {
+            ggml_backend_synchronize(sched->backends[b]);
+        }
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tl_wall_start).count();
+        FILE * fp = fopen(timeline_path, "a");
+        if (fp) {
+            fprintf(fp, "{\"step\":%d,\"n_splits\":%d,\"wall_ms\":%.4f,\"backends\":[",
+                    timeline_step_id, sched->n_splits, wall_ms);
+            for (int b = 0; b < sched->n_backends; ++b) {
+                fprintf(fp, "%s\"%s\"", b ? "," : "", ggml_backend_name(sched->backends[b]));
+            }
+            fprintf(fp, "],\"splits\":[");
+            for (int s = 0; s < sched->n_splits; ++s) {
+                const SplitTimelineRec & r = tl_recs[(size_t) s];
+                float t_s = (r.ev_comp_start && tl_t0[r.backend_id]) ? ggml_backend_event_elapsed_ms(tl_t0[r.backend_id], r.ev_comp_start) : -1.0f;
+                float t_e = (r.ev_comp_end && tl_t0[r.backend_id]) ? ggml_backend_event_elapsed_ms(tl_t0[r.backend_id], r.ev_comp_end) : -1.0f;
+                float dur = (r.ev_comp_start && r.ev_comp_end) ? ggml_backend_event_elapsed_ms(r.ev_comp_start, r.ev_comp_end) : 0.0f;
+                float cdur = (r.ev_copy_start && r.ev_copy_end) ? ggml_backend_event_elapsed_ms(r.ev_copy_start, r.ev_copy_end) : 0.0f;
+                float cstart = (r.ev_copy_start && r.copy_src_backend_id >= 0 && tl_t0[r.copy_src_backend_id]) ? ggml_backend_event_elapsed_ms(tl_t0[r.copy_src_backend_id], r.ev_copy_start) : -1.0f;
+                fprintf(fp,
+                    "%s{\"id\":%d,\"b\":%d,\"lmin\":%d,\"lmax\":%d,\"n\":%d,\"mmid\":%d,\"fop\":\"%s\",\"lop\":\"%s\",\"s\":%.4f,\"e\":%.4f,\"dur\":%.4f,\"cs\":%.4f,\"cdur\":%.4f,\"cb\":%zu}",
+                    s ? "," : "", s, r.backend_id, r.layer_min, r.layer_max, r.n_nodes, r.has_mmid ? 1 : 0,
+                    ggml_op_name((enum ggml_op) r.first_op), ggml_op_name((enum ggml_op) r.last_op),
+                    t_s, t_e, dur, cstart, cdur, r.copy_bytes);
+            }
+            fprintf(fp, "]}\n");
+            fclose(fp);
+        }
+        for (auto & r : tl_recs) {
+            if (r.ev_copy_start) ggml_backend_event_free(r.ev_copy_start);
+            if (r.ev_copy_end) ggml_backend_event_free(r.ev_copy_end);
+            if (r.ev_comp_start) ggml_backend_event_free(r.ev_comp_start);
+            if (r.ev_comp_end) ggml_backend_event_free(r.ev_comp_end);
+        }
+        for (int b = 0; b < sched->n_backends; ++b) {
+            if (tl_t0[b]) ggml_backend_event_free(tl_t0[b]);
+        }
     }
 
     return GGML_STATUS_SUCCESS;

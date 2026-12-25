@@ -23,3 +23,29 @@ Hardware: `lucebox10` (Lucebox Zero 495)
 1. Greedy decode tok/s, TTFT, and MTP acceptance across 3 domains (prose, coding, math; `max_tokens=256`, `temperature=0`).
 2. `NEMOCHONK_PROFILE=1` step/draft/verify breakdowns and peak VRAM on `hip:0` and `hip:1`.
 3. Follow-up: instrument exact per-layer HIP event timeline (R9700 compute, Strix Halo compute, cross-device transfers, idle gaps).
+
+### Actual Results (Run 00 — Mistral 5 Nano 95B-A7B MXFP4)
+
+| Config | Avg Decode (tok/s) | Prose / Code / Math | Step Latency (median) | TTFT (avg) | Peak VRAM (R9700 / Strix) |
+|---|---:|---|---:|---:|---|
+| `tp_mtp` (`main` default, MTP `k=3`, `T=4`) | **128.24** | 103.9 / 122.9 / 158.0 | **15.37 ms** (`T=4`) + **3.64 ms** (MTP) | 191.2 ms | 28.06 / 27.58 GiB |
+| `tp_ar` (`main` TP, `MTP=0`, `T=1`) | **77.24** | 77.1 / 77.3 / 77.3 | **13.18 ms** (`T=1`) | 204.2 ms | 26.99 / 27.37 GiB |
+| `ep_mtp` (`NEMOCHONK_EXPERT_MODE=ep`, 273/512 slots) | **107.42** | 91.8 / 100.0 / 130.5 | **16.95 ms** (`T=4`, 63.0% hit) | 232.0 ms | 31.20 / 47.99 GiB |
+| `ep_ar` (`NEMOCHONK_EXPERT_MODE=ep`, `MTP=0`, 278/512 slots) | **70.60** | 70.5 / 70.7 / 70.7 | **14.54 ms** (`T=1`, 78.6% hit) | 255.2 ms | 31.40 / 47.77 GiB |
+
+### Hardware GPU Timeline Breakdown (`LUCE_SPLIT_TIMELINE`, median over 10 steady-state steps)
+
+| Config | GPU Span | R9700 Active | R9700 Idle Gaps | Strix Halo Active | Strix Halo Idle | Transfers (sum / bytes) |
+|---|---:|---:|---:|---:|---:|---:|
+| `tp_mtp` (`T=4`) | 16.39 ms | **15.07 ms (91.9%)** | **1.32 ms (8.1%)** | 9.55 ms (58.2%) | 6.82 ms (41.6%) | 0.80 ms / 894 KiB |
+| `tp_ar` (`T=1`) | 13.95 ms | **12.98 ms (93.0%)** | **0.98 ms (7.0%)** | 3.24 ms (23.2%) | 10.72 ms (76.9%) | 0.69 ms / 170 KiB |
+| `ep_mtp` (`T=4`) | 18.89 ms | **16.45 ms (87.1%)** | **2.49 ms (13.2%)** | 10.12 ms (53.6%) | 8.88 ms (47.0%) | 1.55 ms / 2697 KiB |
+| `ep_ar` (`T=1`) | 16.15 ms | **14.01 ms (86.8%)** | **2.05 ms (12.7%)** | 3.00 ms (18.6%) | 13.02 ms (80.7%) | 1.07 ms / 686 KiB |
+
+*(Note: `LUCE_SPLIT_TIMELINE` adds ~0.8–1.0 ms instrumentation sync overhead only when explicitly enabled; unset = 0% overhead.)*
+
+### Key Engineering Finding (Amdahl Law Ceiling on Mistral 5 Nano Default Profile)
+- In `ep_ar` / `ep_mtp` (where R9700 routed `MUL_MAT_ID` is separated into its own split), R9700 **non-routed-expert work alone** (GDN/MQA attention + dense FFNs + always-on shared experts + router + LM head) takes **12.68 ms (`T=1`)** and **13.13 ms (`T=4`)**.
+- Because `main` already uses finely balanced Asymmetric TP (`ab75c091`) on Mistral 5 Nano (only 50 GiB total, with 19.9 GiB of TP expert slices on R9700), **R9700 is already 92–93% utilized** and spends only **0.98–1.32 ms (7–8%)** waiting on slow memory.
+- **Implication:** Cutting slow-memory routed expert work to *zero* on Mistral 5 Nano default profile has an Amdahl ceiling of only **~1.05× (`T=1`) / ~1.13× (`T=4` + MTP)**—far short of the 1.5×–2× wall-clock target unless R9700's own dense/shared/routed compute is also cut, **or** we evaluate **Qwen 3.8 Flash-Next** / **DeepSeek V4.1 Flash** where slow unified memory actually dominates wall-clock decode.
+- Next: Discuss with team and profile **Qwen 3.8 Flash-Next** (and/or **DeepSeek V4.1 Flash**) using the same `LUCE_SPLIT_TIMELINE` profiler to check where R9700 actually stalls on slow memory.

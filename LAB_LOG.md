@@ -92,3 +92,29 @@ Hardware: `lucebox10` (Lucebox Zero 495)
   - **With DSpark speculative decoding:** ~45–75 tok/s greedy decode (README cites 41.5–75.0 tok/s: code ~65, math ~75).
   - **Without speculative decoding (`--no-draft`, `T=1`):** ~20–32 tok/s (~30–50 ms/token).
 - **Expected GPU timeline breakdown:** Because only ~8.6% of routed experts fit on R9700 (`~33/384` per layer) while dense weights are compact (~8 GiB), expect **both single-token (`T=1`) AND speculative verify steps to be heavily Strix-Halo-bound**, with R9700 spending **>55–75% of decode waiting in idle gaps** on slow unified memory—making DeepSeek V4.1 Flash the strongest candidate if we need >1.5×–2× speedup on *both* single-token and speculative decode.
+
+### Actual Results (Run 02 — DeepSeek V4.1 Flash `LuceDS41-128G` + DSpark, `--max-ctx 65536`)
+
+| Config | Avg Decode (tok/s) | Prose / Code / Math | Step Latency (median) | TTFT (avg) | Peak VRAM (R9700 / Strix) | Load Time |
+|---|---:|---|---:|---:|---|---:|
+| `ds41_spec` (`luceds41-128g` + DSpark) | **53.34** | 40.7 / 53.4 / 65.9 | **43.3–63.8 ms** (`q2`..`q5`) + **3.2 ms** DSpark | 986.8 ms | 26.50 / 110.15 GiB | 157 s |
+| `ds41_ar` (`--no-draft`, `T=1`) | **32.99** | 32.7 / 33.2 / 33.1 | **30.3 ms** (`T=1`) | 977.8 ms | 21.69 / 110.04 GiB | 153 s |
+
+### Hardware GPU Timeline Breakdown (`LUCE_SPLIT_TIMELINE`, median over 10 steady-state steps)
+
+| Config | GPU Span | R9700 Active (`mmid` / `non-mmid`) | R9700 Idle Gaps | Strix Halo Active (`mmid`) | Strix Halo Idle | Transfers |
+|---|---:|---|---:|---:|---:|---|
+| `ds41_spec` (`q2..q5`) | 50.85 ms | **38.77 ms (76.3%)** (`16.46` / `22.32`) | **10.70 ms (21.0%)** | **23.71 ms (46.6%)** (`23.71`) | 25.87 ms | 0.93 ms / 3.13 MiB |
+| `ds41_ar` (`T=1`) | 31.82 ms | **29.47 ms (92.6%)** (`12.01` / `17.46`) | **2.32 ms (7.3%)** | **8.90 ms (28.0%)** (`8.90`) | 22.93 ms | 0.59 ms / 0.78 MiB |
+
+*(Note: In `ds41_spec`, Strix Halo cold work is concentrated in deep layers: Q1=1.88 ms, Q2=3.29 ms, Q3=3.92 ms, Q4=3.77 ms, matching the non-uniform `placement_luceds41_128g.json` + KL router bias.)*
+
+---
+
+## Complete 3-Model Baseline Comparison (`main`, `lucebox10`: R9700 32 GB + Strix Halo 192 GB)
+
+| Model | Default Profile | Spec Decode | AR (`T=1`) | TTFT (Spec) | Load Time | Free R9700 VRAM | Spec Verify Strix `mmid` | Spec R9700 Idle | AR (`T=1`) R9700 Active |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Mistral 5 Nano 95B-A7B** | `nemochonk-r9700-strix` (Asymmetric TP + MTP) | **128.2 tok/s** | **77.2 tok/s** | 191 ms | 8 s | ~4.5 GiB | 8.5 ms / 16.4 ms | **1.3 ms (8%)** | 13.0 ms (93%) |
+| **Qwen 3.8 Flash-Next** | `qwen-next-r9700-strix` (Hot/Cold EP + MTP) | **70.8 tok/s** | **58.6 tok/s** | 317 ms | 15 s | **~21.4 GiB** | **17.3–32.2 ms / 32–51 ms** | **12.3 ms (39%) at `T=3`** | 16.8 ms (90%) |
+| **DeepSeek V4.1 Flash** | `luceds41-128g` (Hot/Cold + Router Bias + DSpark) | **53.3 tok/s** | **33.0 tok/s** | 987 ms | 155 s | ~6.1 GiB | 23.7 ms / 50.9 ms | **10.7 ms (21%)** | 29.5 ms (93%) |

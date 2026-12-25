@@ -239,3 +239,20 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
    - **Wall 1 + Wall 2 observed live in MTP `width_ms`:** On `short_prose`, `T=4` verify dropped `37.1 -> 30.3 ms`, but under **Coding & Math domain shift**, `T=4` verify climbed right back to **`36.1–36.5 ms`** (`+6 ms` Strix cold-expert tail!), leaving `6.30 ms` of R9700 idle wait.
    - **Dual-chip critical path on `T=1` AR & `T=4` MTP:** Running all ~7.4 lossless hot picks/tok on R9700 adds `4.54 ms` (`T=1`) / `6.22 ms` (`T=4`) to R9700, making R9700 (`17.55 ms` AR, `20.57 ms` MTP) the new bottleneck once Strix cold work is cut.
    - **Implication for Runs 05 & 06:** Rather than redirecting pruned cold experts onto extra R9700 `mmid` lanes (which only worsens R9700 `hot_mmid`), we should **prune low-confidence tail picks (`theta_cold` + speculative batch-union cold cap on Strix, AND gentle `theta_hot` tail pruning on R9700)** and **absorb the dropped residual into the always-on gated shared expert `ffn_down_shexp` (`0.00 ms` extra compute!)** in Run 06!
+
+---
+
+## Run 05 — HMA Smart Routing (Confidence Gate + Batch-Union Cold Cap + Dual-Chip Tail Gate + Selective Cold-Skip, Pre-Weight-Adaptation)
+
+### Hypothesis (committed BEFORE running)
+- **What changes over Run 04 (`theta_cold=0, cap=0`):**
+  1. **Cold Confidence Gate (`theta_cold`) + Prefix-Safe Batch-Union Cold Cap (`cap = cap_base + cap_per_tok * T`):** Prunes low-weight cold picks (`w < theta_cold`, without redirecting to extra R9700 `mmid`) and caps unique cold experts across both `T=1` AR and `T>1` speculative verify batches (with `t=0` prefix-safe protection). Directly breaks **Wall 1** (speculative batch-union explosion) AND **Wall 2 latency spikes** on OOD Coding & Math (`width=4` verify was `36.5 ms` on Math vs `30.3 ms` on Prose in Run 04).
+  2. **Dual-Chip Tail Gate (`theta_hot`, preserving rank-0):** Prunes tiny low-weight tail picks (`w < theta_hot`, `k >= 1`) on R9700 hot experts too, attacking R9700 `hot_mmid` (`4.54 ms` AR / `6.22 ms` MTP) which became the new bottleneck once Strix Halo was slashed.
+  3. **Optional Selective Static `cold_skip` (`cap_base < 0`):** On ultra-peaked layers where non-uniform hot allocation already covers `>90-100%` of Prose routing mass (e.g., `L47` = 100% at Top-192, `L15/L31/L43-L46` = 93-95%), bypasses Strix Halo entirely in the static HIP graph (0 PCIe traffic, 0 splits, 0 Strix compute). Evaluated strictly as an ablation against zero-skip configs so we never sacrifice OOD Coding & Math accuracy.
+  4. **No weight adaptation yet (pre-Run 06 baseline):** Measures raw pre-adaptation Prose PPL/KL and Coding/Math accuracy so Run 06 ($O(1)$-VRAM closed-form `ffn_down_shexp` ridge adaptation) has a clean before/after ablation.
+- **Expected results (Run 05 sweep):**
+  - **Slow-memory (`Strix mmid`) cut:** Expect **-70% to -88%** vs `main_default` on **BOTH** `T=1` AR (`6.51 ms -> ~1.0-1.8 ms`) and MTP verify (`14.39 ms -> ~2.0-4.0 ms`), crushing R9700 idle wait (`9.06 ms -> <1.5 ms`).
+  - **Wall-clock decode speed:**
+    - **MTP Speculative:** Expect `T=4` verify to drop `34.4-37.1 ms -> ~19-23 ms` (`~1.65x-1.85x` faster verify!), unlocking wider adaptive MTP drafts (`k=4..5`) and pushing short-prompt decode to **`~125-155+ tok/s` (`~1.5x-1.85x` over `main_default_mtp`)** across Prose, Coding, and Math.
+    - **Single-token AR (`T=1`):** Expect `~65-78 tok/s` (`~1.15x-1.35x` over `main_default_ar`, `~1.45x-1.70x` over `main + placement`) as `hot_mmid` (`4.54 -> ~2.0 ms`), `gpu0_idle` (`2.37 -> ~0.3 ms`), and sync splits shrink.
+  - **Quality (pre-adaptation):** Mild Prose PPL bump (`+0.05` to `+0.30` depending on aggressiveness) and measurable OOD Coding/Math dip (`~1-4%` before weight adaptation), which **Run 06** will recover to `<= ~1%` of `main` with `0%` extra serving overhead.

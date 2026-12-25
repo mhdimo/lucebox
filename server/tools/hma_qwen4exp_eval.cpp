@@ -141,11 +141,11 @@ int main(int argc, char ** argv) {
     }
 
     const std::string model_path = argv[1];
-    std::string profile_path, eval_path, out_csv, out_stats, save_ref, cmp_ref, out_json, placement_csv;
+    std::string profile_path, eval_path, out_csv, out_stats, save_ref, cmp_ref, out_json, placement_csv, hma_dir;
     int profile_tokens = 32768;
-    int eval_tokens = 2048;
+    int eval_tokens = 1024;
     int chunk = 512;
-    int batch = 4;
+    int batch = 1;
     int target_gpu = 0;
     int expert_gpu = 1;
     uint64_t budget_mb = 8192;
@@ -166,6 +166,7 @@ int main(int argc, char ** argv) {
         else if (a == "--target-gpu") target_gpu = std::atoi(next().c_str());
         else if (a == "--expert-gpu") expert_gpu = std::atoi(next().c_str());
         else if (a == "--expert-placement") placement_csv = next();
+        else if (a == "--hma-dir") hma_dir = next();
         else if (a == "--budget-mb") budget_mb = (uint64_t) std::stoull(next());
         else if (a == "--out-csv") out_csv = next();
         else if (a == "--out-stats") out_stats = next();
@@ -201,6 +202,13 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "[hma_eval] Loaded Qwen4Exp in %.2fs (layers=%d experts=%d used=%d vocab=%d split=%d)\n",
                  load_s, w.n_layer, w.n_expert, w.n_expert_used, w.n_vocab, (int) w.experts_offloaded());
 
+    if (!hma_dir.empty() && w.experts_offloaded()) {
+        w.hma = std::make_unique<Qwen4ExpHmaState>();
+        if (!w.hma->init(backend, w, hma_dir)) {
+            std::fprintf(stderr, "[hma_eval] Qwen4ExpHmaState::init failed\n");
+            return 1;
+        }
+    }
     // Optional hot-expert placement (for comparing main + --expert-placement)
     if (!placement_csv.empty() && w.experts_offloaded()) {
         MoeHybridRoutingStats rstats;
@@ -390,6 +398,12 @@ int main(int argc, char ** argv) {
                 if (!fr.ok) {
                     std::fprintf(stderr, "[hma_eval] eval forward failed at p=%d\n", p);
                     return 1;
+                }
+                if (use_verify) {
+                    if (!qwen4exp_verify_rollback(backend, w, cache, p - s0, n)) {
+                        std::fprintf(stderr, "[hma_eval] verify rollback/commit failed at p=%d\n", p);
+                        return 1;
+                    }
                 }
                 for (int r = 0; r < n; ++r) {
                     const float * row = logits.data() + (size_t) r * (size_t) V;

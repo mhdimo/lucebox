@@ -186,6 +186,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.execution_.fused_verify_f16_kv =
         args.ds4_fused_verify_f16_kv;
     plan.execution_.expert_placement = args.expert_placement;
+    plan.execution_.hma_dir = args.hma_dir;
     plan.execution_.router_bias = args.ds4_router_bias;
     plan.execution_.protected_experts = args.ds4_protected_experts;
     plan.execution_.cluster = args.cluster;

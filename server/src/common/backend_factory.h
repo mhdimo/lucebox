@@ -98,6 +98,7 @@ public:
         bool fused_decode = false;
         bool fused_verify_f16_kv = false;
         std::string expert_placement;
+        std::string hma_dir;
         std::string router_bias;
         std::string protected_experts;
         cluster::ClusterConfig cluster;

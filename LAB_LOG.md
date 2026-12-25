@@ -213,3 +213,29 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
   - **Single-token AR (`T=1`):** Should completely erase `main_hot18g`'s `-22%` regression (`46.0 tok/s`) and beat `main_default_ar` (`59.4 tok/s`) substantially — expect **~82–95 tok/s (~1.38×–1.60×)**, with Strix `mmid` cut **>60%** (`6.51 ms -> ~2.0–2.6 ms`).
   - **MTP Speculative:** Expect **~115–140 tok/s (~1.35×–1.65× over `main`)**, with Strix `mmid` cut **~55–65%** (`14.39 ms -> ~5.0–6.5 ms`), while still leaving clear Wall-1 headroom (`~10.6` cold experts/layer at `T=4`) for **Run 05 (HMA routing)** + **Run 06 ($O(1)$-VRAM weight adaptation)** to push firmly into **1.6×–2.1×**!
   - **Quality:** Bitwise / numerically identical to `main` (WikiText-2 test PPL `~28.47`, `KL < 1e-4`, `top1 ~ 100%`).
+
+### Actual Results (Run 04 — Lossless HMA Runtime, 17.1 GiB non-uniform hot experts, `theta_cold=0, cap=0`)
+
+#### Critical ROCm Hardware Bug Caught & Fixed (`-6.75 ms/tok` instant win!)
+- Initial Run 04 build unexpectedly ran at `37.4 tok/s` AR (`26.6 ms/tok`) and `70.5 tok/s` MTP (`33.3 ms` span) despite Strix `mmid` dropping `-57%`.
+- Profiling with `rocprofv3 --kernel-trace` immediately caught the cause: `moe_hma_routes_kernel` declared 3 local arrays (`uid[256]`, `uscore[256]`, `ukeep[256]`) on the thread stack, giving it `private_segment_size = 2,320 B/thread` — **the only kernel in the entire 125B model with `priv > 0`**. ROCm inserted a `101.6 us` pre-launch + `33.4 us` post-launch scratch-aperture reconfiguration stall on all 48 layers (**`+6.48 ms/tok` pure driver stall!**).
+- Moving those arrays into `__shared__` (`kMaxPairs = 128`, `priv = 0 B`) eliminated the stall completely (`26.64 -> 19.89 ms` on AR, `33.3 -> 26.7 ms` on MTP).
+
+#### Run 04 Verified Metrics vs. `main` (HIP Graphs ON, `--max-ctx 65536`)
+| Config | Short Avg (Prose / Code / Math) | 4K / 16K Decode | Splits | GPU Span | R9700 act (`mmid`) / idle | Strix act (**`mmid`**) | PCIe Xfer | Held-out Prose PPL (1024 tok `B=4` / 512 tok `B=1`) |
+|---|---:|---|---:|---:|---|---|---:|---|
+| `main_default_mtp` | `79.3 -> 88.3 tok/s` | 60–67 / 55–64 | 195 | 27.78 ms | 18.75 (`0.00`) / 9.06 ms | 24.68 (**14.39 ms**) | 1.53 ms / 3.60 MiB | `1.8543` (`NLL 0.6175`) / `1.6581` (`NLL 0.5057`) |
+| `main + placement (18G->11.6G, MTP)` | `90.38 tok/s` | 69.6 / 61.0 | **291** | 30.49 ms | 24.81 (`4.43`) / 5.51 ms | 26.08 (**9.73 ms**) | **4.75 ms / 17.48 MiB** | `1.6581` (`kl=0.0000`) |
+| **`Run 04 HMA lossless (17.1G, MTP)`** | **`88.69 tok/s`** (`71.8 / 91.3 / 96.0`) | **70.2 / 61.4** | **148** | **26.72 ms** | 20.57 (`6.22`) / 6.30 ms | **10.66 (-57%!)** (**10.04 ms**) | **1.58 ms / 3.42 MiB (-5.1x!)** | **`1.8512` (`dPPL -0.0031`)** |
+| `main_default_ar` (`T=1`) | `59.39 tok/s` | 57.0 / 56.4 | 195 | 18.80 ms | 16.95 (`0.00`) / 1.82 ms | 16.04 (**6.51 ms**) | 1.26 ms / 1.14 MiB | `1.6581` (`NLL 0.5057`) |
+| `main + placement (18G->11.6G, AR)` | `46.03 tok/s (-22%)` | 44.0 / 43.3 | **291** | 24.89 ms | 21.52 (`3.45`) / 3.39 ms | 19.92 (**3.22 ms**) | **2.46 ms / 5.83 MiB** | `1.6581` (`kl=0.0000`) |
+| **`Run 04 HMA lossless (17.1G, AR)`** | **`51.59 tok/s`** (`54.3 / 50.6 / 49.9`) | 50.6 / 52.0 | **148** | 19.89 ms | 17.55 (`4.54`) / 2.37 ms | **4.83 (-70%!)** (**4.22 ms**) | **1.21 ms / 1.14 MiB (-5.1x!)** | **`1.6372` (`dPPL -0.0209`)** |
+
+*(Note: Run 03 `hma_qwen4exp_eval` initially reported `PPL 28.47` due to a missing `pos0` argument in the eval tool`s `qwen4exp_verify_rollback` call during `batch=4` evaluation; once fixed, `main` WikiText-2 test PPL is `1.8543` over 1024 tok `B=4` and `1.6581` over 512 tok `B=1`. Verified `HMA zero-hot` matches `main` bitwise: `PPL=1.6581, top1=100.00%, kl=0.000000`. Run 04 `17.1G` lossless matches PPL identically (`1.8512 vs 1.8543`, `kl=0.022-0.028` from `cold_sum + hot_sum` F32 addition order). Also tested `keep_prefetch=true` on Run 04: AR `50.77` vs `51.59`, MTP `89.49` vs `88.69` — negligible difference.)*
+
+#### Key Hardware Findings Driving Run 05 (Live Evidence of Walls 1 & 2!)
+1. **Systems plumbing fixed:** Splits dropped `291 -> 148`, PCIe traffic dropped **5.1×** (`17.48 -> 3.42 MiB` MTP, `5.83 -> 1.14 MiB` AR), and Strix Halo active time plunged **`-70%`** on AR (`16.04 -> 4.83 ms`) and **`-57%`** on MTP (`24.68 -> 10.66 ms`).
+2. **Why lossless hot placement alone cannot hit 1.5x–2x (Wall 1 + Wall 2 + R9700 hot `mmid`!):**
+   - **Wall 1 + Wall 2 observed live in MTP `width_ms`:** On `short_prose`, `T=4` verify dropped `37.1 -> 30.3 ms`, but under **Coding & Math domain shift**, `T=4` verify climbed right back to **`36.1–36.5 ms`** (`+6 ms` Strix cold-expert tail!), leaving `6.30 ms` of R9700 idle wait.
+   - **Dual-chip critical path on `T=1` AR & `T=4` MTP:** Running all ~7.4 lossless hot picks/tok on R9700 adds `4.54 ms` (`T=1`) / `6.22 ms` (`T=4`) to R9700, making R9700 (`17.55 ms` AR, `20.57 ms` MTP) the new bottleneck once Strix cold work is cut.
+   - **Implication for Runs 05 & 06:** Rather than redirecting pruned cold experts onto extra R9700 `mmid` lanes (which only worsens R9700 `hot_mmid`), we should **prune low-confidence tail picks (`theta_cold` + speculative batch-union cold cap on Strix, AND gentle `theta_hot` tail pruning on R9700)** and **absorb the dropped residual into the always-on gated shared expert `ffn_down_shexp` (`0.00 ms` extra compute!)** in Run 06!

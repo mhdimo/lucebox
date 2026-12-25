@@ -313,6 +313,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
         cfg.expert_placement_path = execution.expert_placement;
+        cfg.hma_dir = execution.hma_dir;
         cfg.chunk = execution.chunk;
         cfg.max_concurrency = execution.max_concurrency;
         cfg.cache_type_k = cache.cache_type_k;

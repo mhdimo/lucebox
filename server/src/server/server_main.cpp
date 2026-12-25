@@ -855,6 +855,14 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                               : std::strcmp(flag, "--ds4-protected-experts") == 0 ? bargs.ds4_protected_experts
                                                                                   : bargs.expert_placement;
             dst = path;
+        } else if (std::strcmp(argv[i], "--hma-dir") == 0 && i + 1 < argc) {
+            const char * dir = argv[++i];
+            std::error_code ec;
+            if (!*dir || !std::filesystem::is_directory(dir, ec)) {
+                std::fprintf(stderr, "[server] --hma-dir: no such directory '%s'\n", dir);
+                return 2;
+            }
+            bargs.hma_dir = dir;
         } else if (std::strncmp(argv[i], "--cluster-", 10) == 0) {
             // Expert-parallel cluster flags.
             const char * flag = argv[i];

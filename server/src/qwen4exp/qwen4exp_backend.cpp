@@ -588,7 +588,14 @@ bool Qwen4ExpBackend::load_target() {
     // Build static (no-hot) read-ahead routers on the expert device before
     // plan_chunk() so cold start caches the exact static-router graph parity
     // and the first split-mode reinstate hits the chunk-plan cache directly.
-    if (weights_.expert_backend && (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)) {
+    if (!cfg_.hma_dir.empty() && cfg_.chunk <= 0) {
+        HmaManifest hm;
+        if (HmaManifest::load_from_dir(cfg_.hma_dir, hm) && hm.max_auto_chunk > 0) {
+            cfg_.chunk = hm.max_auto_chunk;
+            std::fprintf(stderr, "[qwen4exp-hma] setting prompt chunk=%d to preserve fast-GPU VRAM for hot experts\n", cfg_.chunk);
+        }
+    }
+    if (weights_.expert_backend && cfg_.hma_dir.empty() && (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)) {
         load_qwen4exp_read_ahead(weights_);
     }
     resolve_indexer_recall();   // before the pool is sized: recall's rows come out of the auto budget
@@ -801,6 +808,28 @@ bool Qwen4ExpBackend::load_target() {
 bool Qwen4ExpBackend::load_hot_experts() {
     if (!weights_.experts_offloaded() || chunk_ <= 0)
         return true;
+    if (!cfg_.hma_dir.empty() && cfg_.max_concurrency == 1) {
+        Qwen4ExpChunkPlan room;
+        room.rows = chunk_;
+        plan_chunk(&room);
+        const size_t hip_graph_reserve = std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr ? (512ull << 20) : 0;
+        const size_t headroom = std::max(room.chunk_bytes / 9, room.available / 12);
+        const size_t margin = kQwen4ExpHotExpertMargin + hip_graph_reserve;
+        const size_t needed = room.chunk_bytes == 0 || room.chunk_bytes == SIZE_MAX ||
+                              room.chunk_bytes > SIZE_MAX - headroom - margin
+                            ? SIZE_MAX : room.chunk_bytes + headroom + margin;
+        const uint64_t spare = needed < room.available ? room.available - needed : 0;
+        const uint64_t budget = std::min<uint64_t>(expert_budget_bytes_from_env(UINT64_MAX), spare);
+        weights_.hma = std::make_unique<Qwen4ExpHmaState>();
+        if (!weights_.hma->init(backend_, weights_, cfg_.hma_dir, budget)) {
+            weights_.hma.reset();
+            return false;
+        }
+        if (!weights_.hma->disable_ahead && weights_.expert_backend) {
+            load_qwen4exp_read_ahead(weights_);
+        }
+        return true;
+    }
     if (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)
         return load_qwen4exp_hot_experts(backend_, weights_, nullptr, 0);
 

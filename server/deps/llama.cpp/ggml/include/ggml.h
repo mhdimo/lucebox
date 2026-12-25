@@ -2753,6 +2753,7 @@ extern "C" {
         GGML_MOE_FUSED_COMBINE_LANES      = -16,
         GGML_MOE_FUSED_SPEC_BUDGET        = -17,
         GGML_MOE_FUSED_SPEC_RENORM        = -18,
+        GGML_MOE_FUSED_HMA_ROUTES         = -19,
     };
 
     // Word offsets in ggml_tensor::op_params for the host mailbox pair. All
@@ -2996,7 +2997,22 @@ extern "C" {
     // routes), lanes F32 [n_embd, n_lanes, T] (the target's on the hot slots), weights F32 [n_used, T], routes from
     // ggml_moe_hot_routes(hot_slots = false). Same products, same route order: when a lane gives the expert device's
     // bits for its pick, the sum does not depend on which picks were hot.
-    GGML_API struct ggml_tensor * ggml_moe_combine_lanes(
+    // HMA fused single-launch router split: produces [n_used, T, 2] I32 where
+    // slice 0 is hot_sel (hot slot 0..H_l-1 or -1) and slice 1 is cold_sel (expert id or -1),
+    // applying per-layer confidence gate theta_cold, speculative batch-union cold cap
+    // (cap_base + cap_per_tok * T), and optional cold-to-hot surrogate redirection (flags bit 0)
+    // and prefix-safe t=0 preservation (flags bit 1).
+    GGML_API struct ggml_tensor * ggml_moe_hma_routes(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sel,
+            struct ggml_tensor  * wsel,
+            struct ggml_tensor  * lut_surr,
+            float                 theta_cold,
+            int                   cap_base,
+            int                   cap_per_tok,
+            int                   flags);
+
+        GGML_API struct ggml_tensor * ggml_moe_combine_lanes(
             struct ggml_context * ctx,
             struct ggml_tensor  * down,
             struct ggml_tensor  * lanes,

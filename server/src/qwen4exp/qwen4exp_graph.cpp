@@ -613,6 +613,58 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
         ggml_tensor * routed = ggml_inkling2_moe_masked_sum(c, hot_down, wsel, hot_sel, cold_sum, /*out_f16=*/0);
         return ggml_add(c, routed, shared);
     }
+    if (expert_nodes && qwen4exp_split_layer(L, w) && w.hma && step_rows &&
+        cur->ne[1] <= QWEN4EXP_MTP_MAX_VERIFY && !qwen4exp_has_expert_lora(w.lora.get(), L)) {
+        const int il = layer_index(L, w);
+        if (il >= 0 && il < (int) w.hma->lut_surr.size() && w.hma->lut_surr[(size_t) il]) {
+            const int64_t n_tokens = cur->ne[1];
+            const bool fused_router = (gf != nullptr);
+            ggml_tensor * sel = nullptr, * wsel = nullptr, * shared_logit = nullptr;
+            moe_router(c, cur, L, w, &sel, &wsel, fused_router, gf, !w.gfx1151 ? &shared_logit : nullptr);
+
+            // Single-launch fused HMA route split -> [n_used, T, 2] I32 (slice 0: hot_sel, slice 1: cold_sel)
+            ggml_tensor * routes = ggml_moe_hma_routes(
+                c, sel, wsel, w.hma->lut_surr[(size_t) il],
+                w.hma->theta_cold[(size_t) il],
+                w.hma->cap_base[(size_t) il],
+                w.hma->cap_per_tok[(size_t) il],
+                w.hma->route_flags);
+            ggml_tensor * hot_sel  = ggml_view_2d(c, routes, w.n_expert_used, n_tokens, routes->nb[1], 0);
+            ggml_tensor * cold_sel = ggml_view_2d(c, routes, w.n_expert_used, n_tokens, routes->nb[1], routes->nb[2]);
+
+            // Cold picks on Strix Halo (concurrent): reduce locally to [n_embd, T] -> 5x less PCIe traffic!
+            ggml_tensor * cold_x3   = ggml_reshape_3d(c, cur, w.n_embd, 1, n_tokens);
+            ggml_tensor * cold_down = moe_experts(c, L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
+                                                  cold_x3, cold_sel, expert_nodes);
+            ggml_tensor * cold_sum  = ggml_inkling2_moe_masked_sum(c, cold_down, wsel, cold_sel, nullptr, /*out_f16=*/0);
+            expert_nodes->push_back(cold_sum);
+
+            // Hot picks + always-on gated shared expert on R9700 (concurrent with Strix Halo!)
+            ggml_tensor * hot_down = nullptr;
+            if (w.hma->gate[(size_t) il]) {
+                ggml_tensor * hot_x3 = ggml_reshape_3d(c, cur, w.n_embd, 1, n_tokens);
+                hot_down = moe_experts(c, w.hma->gate[(size_t) il], w.hma->up[(size_t) il],
+                                       w.hma->down[(size_t) il], hot_x3, hot_sel);
+            }
+            ggml_tensor * shared = nullptr;
+            moe_shared(c, cur, L, w.lora.get(), &shared, &shared_logit, shared_logit);
+            shared = ggml_mul(c, shared, ggml_sigmoid(c, shared_logit));
+
+            if (gf) {
+                ggml_build_forward_expand(gf, sel);
+                ggml_build_forward_expand(gf, wsel);
+                ggml_build_forward_expand(gf, routes);
+                ggml_build_forward_expand(gf, cold_sum);  // kick off Strix Halo immediately!
+                if (hot_down) ggml_build_forward_expand(gf, hot_down);
+                ggml_build_forward_expand(gf, shared);
+                if (!w.hma->disable_prefetch) prefetch_next_weights(c, gf, shared, il, w);
+            }
+            ggml_tensor * routed = hot_down
+                ? ggml_inkling2_moe_masked_sum(c, hot_down, wsel, hot_sel, cold_sum, /*out_f16=*/0)
+                : cold_sum;
+            return ggml_add(c, routed, shared);
+        }
+    }
     if (expert_nodes && qwen4exp_split_layer(L, w)) {
         const Qwen4ExpMoeRoute r = build_moe_route(c, cur, L, w, gf, step_rows);
         // The read-ahead (kReadAheadPicks): its nodes come after the target's router, so the scheduler queues them

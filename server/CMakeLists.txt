@@ -596,7 +596,9 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_batch_engine.cpp
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_backend_images.cpp
+    src/common/hma_config.cpp
     src/qwen4exp/qwen4exp_hot.cpp
+    src/qwen4exp/qwen4exp_hma.cpp
     src/nemochonk/nemochonk_loader.cpp
     src/nemochonk/nemochonk_hot.cpp
     src/nemochonk/nemochonk_cache.cpp

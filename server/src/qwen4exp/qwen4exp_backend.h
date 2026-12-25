@@ -43,6 +43,7 @@ struct Qwen4ExpBackendConfig {
     // experts stay on `device`.
     std::optional<DevicePlacement> expert_device;
     std::string     expert_placement_path;  // routing-stats CSV: its most-routed experts run on `device`
+    std::string     hma_dir;                // --hma-dir <dir>: HMA manifest + weight overlay
     int             chunk     = 0;  // auto: measured allocation budget
     int             max_concurrency = 1;
     ggml_type       cache_type_k = GGML_TYPE_COUNT; // GGML_TYPE_COUNT = default (F16)

@@ -9816,6 +9816,33 @@ struct ggml_tensor * ggml_moe_fused_wake_hold(
     return result;
 }
 
+struct ggml_tensor * ggml_moe_hma_routes(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sel,
+        struct ggml_tensor  * wsel,
+        struct ggml_tensor  * lut_surr,
+        float                 theta_cold,
+        int                   cap_base,
+        int                   cap_per_tok,
+        int                   flags) {
+    GGML_ASSERT(sel && sel->type == GGML_TYPE_I32);
+    GGML_ASSERT(wsel && wsel->type == GGML_TYPE_F32);
+    GGML_ASSERT(lut_surr && lut_surr->type == GGML_TYPE_I32 && lut_surr->ne[1] == 2);
+    GGML_ASSERT(sel->ne[0] == wsel->ne[0] && sel->ne[1] == wsel->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, sel->ne[0], sel->ne[1], 2);
+    result->op = GGML_OP_MOE_FUSED;
+    result->src[0] = sel;
+    result->src[1] = wsel;
+    result->src[2] = lut_surr;
+    ggml_set_op_params_i32(result, 0, GGML_MOE_FUSED_HMA_ROUTES);
+    ggml_set_op_params_f32(result, 1, theta_cold);
+    ggml_set_op_params_i32(result, 2, cap_base);
+    ggml_set_op_params_i32(result, 3, cap_per_tok);
+    ggml_set_op_params_i32(result, 4, flags);
+    return result;
+}
+
 struct ggml_tensor * ggml_moe_hot_routes(
         struct ggml_context * ctx,
         struct ggml_tensor  * sel,

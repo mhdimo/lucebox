@@ -960,6 +960,122 @@ static void ggml_cuda_op_ds4_moe_owner_split(
 // GGML_MOE_FUSED_HOT_ROUTES: one thread per token walks its picks in route order and gives each of the first n_lanes
 // picks with a hot slot a lane (ggml_moe_hot_routes). Both outputs come from the same walk, so the expert device's
 // lane numbers and the target's lane slots agree.
+// GGML_MOE_FUSED_HMA_ROUTES: single-block fused HMA router split (hot_sel + cold_sel).
+// Writes [n_used, n_tokens, 2] I32:
+//   slice 0 (hot_sel):  hot slot [0..H_l-1] for native hot picks or surrogate-redirected pruned cold picks, else -1
+//   slice 1 (cold_sel): expert id for surviving cold picks, else -1
+// Applies per-layer confidence gate `theta_cold`, speculative batch-union cold cap
+// `cap = cap_base + cap_per_tok * n_tokens` (when n_tokens > 1 and cap > 0), optional surrogate redirection
+// (flags & 1), and prefix-safe t=0 protection (flags & 2).
+static __global__ void moe_hma_routes_kernel(
+        const int32_t * __restrict__ sel,      const int64_t sel_ld,
+        const float   * __restrict__ wsel,     const int64_t w_ld,
+        const int32_t * __restrict__ lut_surr, const int n_expert,
+        int32_t       * __restrict__ dst,      const int64_t dst_slice_stride,
+        const int n_used, const int n_tokens,
+        const float theta_cold, const int cap_base, const int cap_per_tok, const int flags) {
+    // Max pairs for decode/verify: 16 * 16 = 256 (Qwen4Exp uses 10 * <=8 = 80)
+    constexpr int kMaxPairs = 128;
+    __shared__ int32_t sh_hot[kMaxPairs];
+    __shared__ int32_t sh_cold[kMaxPairs];
+    __shared__ float   sh_w[kMaxPairs];
+    __shared__ int32_t sh_uid[kMaxPairs];
+    __shared__ float   sh_uscore[kMaxPairs];
+    __shared__ uint8_t sh_ukeep[kMaxPairs];
+
+    const int32_t * lut  = lut_surr;
+    const int32_t * surr = lut_surr + n_expert;
+    const bool use_surr    = (flags & 1) != 0;
+    const bool prefix_safe = (flags & 2) != 0;
+    const int np = n_used * n_tokens;
+
+    for (int idx = threadIdx.x; idx < np; idx += blockDim.x) {
+        const int t = idx / n_used;
+        const int k = idx % n_used;
+        const int32_t e = sel[k + (int64_t) t * sel_ld];
+        const float   w = wsel[k + (int64_t) t * w_ld];
+        sh_w[idx]    = w;
+
+        const bool valid = (e >= 0 && e < n_expert);
+        const int32_t slot = valid ? lut[e] : -1;
+        if (slot >= 0) {
+            sh_hot[idx]  = slot;
+            sh_cold[idx] = -1;
+        } else if (!valid || (theta_cold > 0.0f && w < theta_cold)) {
+            sh_cold[idx] = -1;
+            sh_hot[idx]  = (use_surr && valid) ? surr[e] : -1;
+        } else {
+            sh_hot[idx]  = -1;
+            sh_cold[idx] = e;
+        }
+    }
+    __syncthreads();
+
+    // Speculative batch-union cold cap (only when verifying T > 1 and cap > 0)
+    const int cap = (n_tokens > 1 && (cap_base > 0 || cap_per_tok > 0))
+        ? (cap_base + cap_per_tok * n_tokens) : 0;
+    if (cap > 0 && threadIdx.x == 0) {
+        int32_t * uid    = sh_uid;
+        float   * uscore = sh_uscore;
+        uint8_t * ukeep  = sh_ukeep;
+        int nu = 0;
+
+        for (int idx = 0; idx < np; ++idx) {
+            const int32_t e = sh_cold[idx];
+            if (e < 0) continue;
+            const int t = idx / n_used;
+            // Prefix-safe bonus guarantees t=0 surviving cold picks are never evicted vs T=1
+            const float contrib = sh_w[idx] + ((prefix_safe && t == 0) ? 10.0f : 0.0f);
+            int found = -1;
+            for (int u = 0; u < nu; ++u) {
+                if (uid[u] == e) { found = u; break; }
+            }
+            if (found >= 0) {
+                uscore[found] += contrib;
+            } else {
+                uid[nu] = e;
+                uscore[nu] = contrib;
+                ukeep[nu] = 0;
+                nu++;
+            }
+        }
+        if (nu > cap) {
+            // Select top `cap` unique cold experts by score
+            for (int c = 0; c < cap; ++c) {
+                int best = -1;
+                float best_s = -1.0f;
+                for (int u = 0; u < nu; ++u) {
+                    if (!ukeep[u] && uscore[u] > best_s) {
+                        best_s = uscore[u];
+                        best = u;
+                    }
+                }
+                if (best >= 0) ukeep[best] = 1;
+            }
+            for (int idx = 0; idx < np; ++idx) {
+                const int32_t e = sh_cold[idx];
+                if (e < 0) continue;
+                bool keep = false;
+                for (int u = 0; u < nu; ++u) {
+                    if (uid[u] == e) { keep = ukeep[u] != 0; break; }
+                }
+                if (!keep) {
+                    sh_cold[idx] = -1;
+                    sh_hot[idx]  = use_surr ? surr[e] : -1;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    int32_t * dst_hot  = dst;
+    int32_t * dst_cold = dst + dst_slice_stride;
+    for (int idx = threadIdx.x; idx < np; idx += blockDim.x) {
+        dst_hot[idx]  = sh_hot[idx];
+        dst_cold[idx] = sh_cold[idx];
+    }
+}
+
 static __global__ void moe_hot_routes_kernel(
         const int32_t * __restrict__ sel, const int64_t sel_ld, const int32_t * __restrict__ lut, const int n_expert,
         int32_t * __restrict__ hist, int32_t * __restrict__ dst, const int n_used, const int n_lanes, const int n_tokens,
@@ -1219,6 +1335,27 @@ void ggml_cuda_op_moe_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             (const float   *) weights->data,  (int64_t) (weights->nb[1]  / sizeof(float)),
             (float         *) dst->data,      (int64_t) (dst->nb[1]      / sizeof(float)),
             n_used, n_tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (mode == GGML_MOE_FUSED_HMA_ROUTES) {
+        const ggml_tensor * sel      = dst->src[0];
+        const ggml_tensor * wsel     = dst->src[1];
+        const ggml_tensor * lut_surr = dst->src[2];
+        const float theta_cold = ggml_get_op_params_f32(dst, 1);
+        const int   cap_base   = ggml_get_op_params_i32(dst, 2);
+        const int   cap_per    = ggml_get_op_params_i32(dst, 3);
+        const int   flags      = ggml_get_op_params_i32(dst, 4);
+        GGML_ASSERT(ggml_is_contiguous(dst) && dst->type == GGML_TYPE_I32 && dst->ne[2] == 2);
+        const int n_used   = (int) sel->ne[0];
+        const int n_tokens = (int) sel->ne[1];
+        GGML_ASSERT(n_used * n_tokens <= 128);
+        moe_hma_routes_kernel<<<1, 64, 0, ctx.stream()>>>(
+            (const int32_t *) sel->data,      (int64_t) (sel->nb[1]  / sizeof(int32_t)),
+            (const float   *) wsel->data,     (int64_t) (wsel->nb[1] / sizeof(float)),
+            (const int32_t *) lut_surr->data, (int) lut_surr->ne[0],
+            (int32_t       *) dst->data,      (int64_t) (dst->nb[2]  / sizeof(int32_t)),
+            n_used, n_tokens, theta_cold, cap_base, cap_per, flags);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

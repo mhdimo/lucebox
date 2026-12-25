@@ -100,6 +100,7 @@ struct BackendArgs {
     bool            ds4_fused_verify_f16_kv = false;
     // Expert ownership and routing files (see docs/DS41.md); empty = unused.
     std::string     expert_placement;       // --expert-placement (alias --ds4-expert-placement)
+    std::string     hma_dir;                // --hma-dir <dir>: HMA manifest + weight overlay
     std::string     ds4_router_bias;
     // Expert-parallel cluster rank (--cluster-*); size 0 = a single box.
     cluster::ClusterConfig cluster;

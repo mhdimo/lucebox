@@ -14,6 +14,7 @@
 #include "common/moe_hybrid_routing_stats.h"
 #include "common/parallel_upload.h"
 #include "qwen4exp_hot.h"
+#include "qwen4exp_hma.h"
 
 #include <cstdint>
 #include <memory>
@@ -253,6 +254,8 @@ struct Qwen4ExpWeights {
     }
     // Split mode: experts the target computes beside the expert device in decode and verify steps (null: none).
     std::unique_ptr<Qwen4ExpHotSet> hot;
+    // HMA runtime state (--hma-dir): non-uniform hot experts + fused routing + weight overlay.
+    std::unique_ptr<Qwen4ExpHmaState> hma;
     ggml_tensor *              qsa_ones = nullptr;   // [indexer_n_head, 128] f32 ones: QSA's uniform head weights
     // Split mode, per layer, on the expert device: the cold experts' router rows as Q8_0 [n_embd, n_cold] and their
     // expert ids [n_cold], for the expert device's read-ahead of the layer's picks (qwen4exp_graph.cpp; null: none).

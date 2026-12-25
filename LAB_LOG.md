@@ -49,3 +49,15 @@ Hardware: `lucebox10` (Lucebox Zero 495)
 - Because `main` already uses finely balanced Asymmetric TP (`ab75c091`) on Mistral 5 Nano (only 50 GiB total, with 19.9 GiB of TP expert slices on R9700), **R9700 is already 92–93% utilized** and spends only **0.98–1.32 ms (7–8%)** waiting on slow memory.
 - **Implication:** Cutting slow-memory routed expert work to *zero* on Mistral 5 Nano default profile has an Amdahl ceiling of only **~1.05× (`T=1`) / ~1.13× (`T=4` + MTP)**—far short of the 1.5×–2× wall-clock target unless R9700's own dense/shared/routed compute is also cut, **or** we evaluate **Qwen 3.8 Flash-Next** / **DeepSeek V4.1 Flash** where slow unified memory actually dominates wall-clock decode.
 - Next: Discuss with team and profile **Qwen 3.8 Flash-Next** (and/or **DeepSeek V4.1 Flash**) using the same `LUCE_SPLIT_TIMELINE` profiler to check where R9700 actually stalls on slow memory.
+
+---
+
+## Run 01 — Baseline Characterization: Qwen 3.8 Flash-Next (`UD-Q4_K_XL` + MTP)
+
+### Hypothesis & Expected Numbers (committed before run)
+- **Model:** `Qwen3.8-Flash-Next-UD-Q4_K_XL` (48 layers: 36 GDN + 12 QSA, 512 routed experts top-10 + 1 shared expert, ~71.7 GiB routed experts on `hip:1` Strix Halo, dense + KV + MTP on `hip:0` R9700).
+- **Profile:** `qwen-next-r9700-strix` (`--target-device hip:0 --expert-device hip:1`, tested at `--max-ctx 65536` and `--max-ctx auto` with `LUCE_HIP_NO_AUTO_UMA=1` so Strix Halo uses its 128 GiB dedicated VRAM).
+- **Expected baseline speeds:**
+  - **With MTP (adaptive verify):** ~60–75 tok/s greedy decode.
+  - **Without MTP (`--verify-width 1`, `T=1`):** ~25–35 tok/s (~28–40 ms/token).
+- **Expected GPU timeline breakdown:** Unlike Mistral 5 Nano (where R9700 was 92–93% busy due to Asymmetric TP), Qwen 3.8 Flash-Next keeps all 71.7 GiB of routed experts on Strix Halo (no TP). Expect **Strix Halo (`hip:1`) to dominate wall-clock decode (~65–80% of step time)** and **R9700 (`hip:0`) to spend >50–65% of the step idle waiting on slow unified memory**—giving a genuine >2× Amdahl ceiling from heterogeneous model adaptation.

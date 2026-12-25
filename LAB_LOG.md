@@ -256,3 +256,47 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
     - **MTP Speculative:** Expect `T=4` verify to drop `34.4-37.1 ms -> ~19-23 ms` (`~1.65x-1.85x` faster verify!), unlocking wider adaptive MTP drafts (`k=4..5`) and pushing short-prompt decode to **`~125-155+ tok/s` (`~1.5x-1.85x` over `main_default_mtp`)** across Prose, Coding, and Math.
     - **Single-token AR (`T=1`):** Expect `~65-78 tok/s` (`~1.15x-1.35x` over `main_default_ar`, `~1.45x-1.70x` over `main + placement`) as `hot_mmid` (`4.54 -> ~2.0 ms`), `gpu0_idle` (`2.37 -> ~0.3 ms`), and sync splits shrink.
   - **Quality (pre-adaptation):** Mild Prose PPL bump (`+0.05` to `+0.30` depending on aggressiveness) and measurable OOD Coding/Math dip (`~1-4%` before weight adaptation), which **Run 06** will recover to `<= ~1%` of `main` with `0%` extra serving overhead.
+
+### Actual Results (Run 05 — HMA Smart Routing, Pre-Weight-Adaptation)
+
+Built dual-chip `theta_cold` + `theta_hot` (preserving rank-0) + `T>=1` prefix-safe batch-union cold cap + optional static `cold_skip` (`cap_base < 0`), all at `16.4 GiB` non-uniform hot experts (`5,620 / 24,576`, `min=84 avg=117.1 max=152`).
+
+#### 1. Run 05 Pareto Sweep vs. `main` (HIP Graphs ON, `--max-ctx 65536`, **NO weight adaptation yet**)
+| Config | Routing Params | MTP Short Avg (Prose / Code / Math) | MTP 4K / 16K | MTP `T=4` / `T=5` Verify | AR (`T=1`) | Strix `mmid` (AR / MTP) | R9700 Idle (MTP) | Held-out Prose PPL (`1024 B=4`) | Top-1 / KL vs `main` |
+|---|---|---:|---|---|---:|---|---:|---:|---|
+| `main_default` | lossless | `79.3 -> 88.3` (`64-71 / 81-90 / 93-104`) | 60-67 / 55-64 | `34.4-37.1 / 45.9 ms` | `59.4 tok/s` | `6.51 / 14.39 ms` | `9.06 ms (33%)` | `1.8543` | `100.0% / 0.000` |
+| `main + placement (11.6G)` | lossless | `90.4` (`63.8 / 102.8 / 104.5`) | 69.6 / 61.0 | `~32 / ~40 ms` | `46.0 (-22%)` | `3.22 / 9.73 ms` | `5.51 ms (18%)` | `1.8543` | `100.0% / 0.000` |
+| `Run 04 lossless (17.1G)` | `th_c=0, th_h=0` | `88.7` (`71.8 / 91.3 / 96.0`) | 70.2 / 61.4 | `30.3-36.5 / 36.7 ms` | `51.6 tok/s` | `4.22 / 10.04 ms` | `6.30 ms (24%)` | `1.8512` | `95.6% / 0.028` |
+| **`r05_a_cold_only`** | `th_c=0.10, cap=1*T, th_h=0, skip=0` | **`97.6`** (`75.5 / 97.0 / 120.2`) | **75.0 / 69.7** | `29.2-30.6 / — ms` | `58.3 tok/s` | **`2.25 (-65%) / 3.98 (-72%) ms`** | **`1.86 ms (8%)`** | **`2.0033`** | `89.4% / 0.220` |
+| **`r05_b_dual_gentle`** | `th_c=0.11, cap=1*T, th_h=0.08, skip=0` | **`107.7`** (`80.0 / 107.7 / 135.3`) | **74.4 / 62.5** | **`27.3-29.3 / 27.6 ms (1.66x!)`** | `59.1 tok/s` | **`2.22 (-66%) / 3.75 (-74%) ms`** | **`1.94 ms (9%)`** | **`2.0666`** | `84.4% / 0.387` |
+| `r05_c_dual_skip` | `th_c=0.11, cap=1*T, th_h=0.09, skip=2` | — | — | — | — | — | — | `2.3208` | `81.5% / 0.505` |
+| `r05_d_dual_strong` | `th_c=0.13, cap=1*T, th_h=0.11, skip=12` | `99.2` (`73.7 / 113.4 / 110.6`) | **81.1 / 76.5** | **`24.3-26.1 / 29.7 ms`** | `~60.4*` | **`1.76 (-73%) / 2.17 (-85%) ms`** | **`1.41 ms (7%)`** | `3.1992` (broken) | `75.7% / 0.796` |
+
+*(Note: In `r05_d_dual_strong_ar`, `short_code` terminated early at 12 tokens due to unadapted PPL 3.20; real 256-token AR speed was `58.8 / 62.0 tok/s`, `span 17.34 ms`.)*
+
+#### 2. `rocprofv3` Kernel Trace of `r05_b_dual_gentle` (`T=1` AR, 64 tokens)
+- **Strix Halo (`gfx1151`) REAL expert compute:** **`1.25 ms/tok`** (`0.607` down + `0.276` gate/up + `0.078` Q8_0 + `0.285` quantize) — **`-79.8%` cut vs `main_default_ar` (`6.20 ms/tok`)!**
+- **R9700 (`gfx1201`) hot expert compute:** **`1.42 ms/tok`** (`0.822` gate/up + `0.521` down + `0.081` Q8_0), plus **`moe_hma_routes_kernel = 0.107 ms/tok`** (`2.2 us/layer`, zero overhead).
+- **R9700 dense + attn + shared floor:** **`12.19 ms/tok`** (`8.06` Q8_0 RDNA4 matvecs + `2.37` HC/F32 + `0.73` GDN/router/FA), confirming `T=1` AR is now completely fast-GPU dense-bound while MTP verify (`T=4..5`) scales dramatically (`T=5` verify `45.9 -> 27.6 ms = 1.66x`!).
+
+#### 3. Critical Finding: Why Run 06 Weight Adaptation Unlocks BOTH Quality AND Speed
+- In `r05_b_dual_gentle_mtp`, unadapted pruning dropped MTP draft acceptance (`Code: 0.773 -> 0.602`, `Math: 0.843 -> 0.689`), costing `~20-25%` of wall-clock decode speed; in `r05_d`, pushing further collapsed acceptance (`Prose: 0.435`), making `r05_d` slower (`99.2`) than `r05_b` (`107.7`) despite faster verify (`24.3 ms`).
+- **Conclusion:** Weight adaptation (Run 06) is doubly critical — restoring trunk logits recovers **both** held-out Coding/Math accuracy (`<= ~1%` drop) **and** MTP speculative acceptance (`+20-30%` more tok/s at the new fast verify speed)!
+
+---
+
+## Run 06 — Streaming $O(1)$-VRAM Closed-Form Weight Adaptation (Prose-Only Calibration, `0%` Serving Overhead)
+
+### Hypothesis (committed BEFORE running)
+- **Method (`server/tools/hma_qwen4exp_adapt.cpp`):**
+  1. Streams `N = 16,384-32,768` tokens of **Prose-only** calibration text (`wikitext2_train_prose.txt`, strictly disjoint from test Prose, Coding, and Math!) through the exact `main` teacher-forced forward pass in small chunks (`chunk = 64`, strictly **$O(1)$ VRAM** independent of $N$).
+  2. For each MoE layer `il = 0..47`, captures the gated shared-expert hidden activation $z_{\text{sh}} = \sigma(g_{\text{sh}}) \cdot \text{SwiGLU}(x W_{\text{gate,sh}}, x W_{\text{up,sh}}) \in \mathbb{R}^{640 \times T}$ and the per-expert outputs `down` $\in \mathbb{R}^{2560 \times 10 \times T}$ (1 layer read back at a time into a single reusable `6.4 MB` host staging buffer!).
+  3. Simulates exact HMA runtime routing (50% `B=4` verify micro-batches + 50% `B=1` AR micro-batches, exact `theta_cold`, `theta_hot`, `cap_base + cap_per_tok * B`, `prefix_safe`) to compute the exact dropped-expert residual $R = \sum_{k \text{ dropped}} w_k y_k \in \mathbb{R}^{2560 \times T}$.
+  4. Accumulates strictly fixed-size streaming normal equations split 80% train / 20% val (`G_tr, G_va` $\in \mathbb{R}^{640 \times 640}$, `B_tr, B_va` $\in \mathbb{R}^{640 \times 2560}$, `val_res_sq` scalar — total host memory `< 800 MB`, GPU extra VRAM `~350 MB`, strictly **$O(1)$ in $N$!**).
+  5. Solves trace-normalized cross-validated ridge $(G_{\text{tr}} + \alpha_l \cdot \text{sc}_l I) \Delta W_{\text{sh}} = B_{\text{tr}}$ per layer over $\alpha_l \in \{10^{-3}, \dots, 3.0\}$ using exact closed-form 20% Prose validation MSE, keeping $\Delta W_{\text{sh}} = 0$ if validation MSE does not improve.
+  6. Adds $\Delta W_{\text{sh}}$ to dequantized `blk.<il>.ffn_down_shexp.weight`, re-quantizes back to its exact original GGUF quantization format via `ggml_quantize_chunk`, and writes compact `hma_weights.bin` (`~80 MB`, loaded in-place at startup -> **`0.00%` extra serving overhead**!).
+- **Expected results (Run 06 on `r05_b_dual_gentle` + tuned operating point):**
+  - **Adaptation time & VRAM:** `< 3 min` on 1 machine (well under `< 30 min` budget), strictly $O(1)$ extra VRAM.
+  - **Held-out Prose PPL (`1024 B=4`):** Expect `2.067` (pre-adapt) -> **`~1.90-1.96`** (`KL` cut by **`~30-50%`**).
+  - **OOD Coding & Math accuracy (HumanEval 64, GSM8K 64, MATH-500 32 — calibrated strictly on Prose!):** Expect **`<= ~1%` accuracy drop vs `main`** (`HumanEval >= 87.5%`, `GSM8K >= 87.5%`, `MATH-500 >= 50-53%`).
+  - **Speculative acceptance & wall-clock speed:** Restoring trunk logits should boost MTP acceptance rate back toward `main`, pushing wall-clock MTP decode from `107.7 tok/s` -> **`~120-145+ tok/s` (`~1.45x-1.75x` over `main`)** with **`-66% to -80%`** slow-memory `mmid` cut on BOTH AR and MTP and **`0%`** extra serving overhead.

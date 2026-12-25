@@ -54,6 +54,7 @@ bool HmaManifest::load_from_dir(const std::string & dir, HmaManifest & out, std:
         HmaLayerManifest lm;
         lm.layer       = lj.value("layer", il);
         lm.theta_cold  = lj.value("theta_cold", 0.0f);
+        lm.theta_hot   = lj.value("theta_hot",  0.0f);
         lm.cap_base    = lj.value("cap_base", 0);
         lm.cap_per_tok = lj.value("cap_per_tok", 0);
         if (lj.contains("hot_experts") && lj["hot_experts"].is_array()) {

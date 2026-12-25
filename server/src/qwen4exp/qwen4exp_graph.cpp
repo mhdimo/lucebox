@@ -628,16 +628,21 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
                 w.hma->theta_cold[(size_t) il],
                 w.hma->cap_base[(size_t) il],
                 w.hma->cap_per_tok[(size_t) il],
-                w.hma->route_flags);
+                w.hma->route_flags,
+                w.hma->theta_hot[(size_t) il]);
             ggml_tensor * hot_sel  = ggml_view_2d(c, routes, w.n_expert_used, n_tokens, routes->nb[1], 0);
             ggml_tensor * cold_sel = ggml_view_2d(c, routes, w.n_expert_used, n_tokens, routes->nb[1], routes->nb[2]);
 
-            // Cold picks on Strix Halo (concurrent): reduce locally to [n_embd, T] -> 5x less PCIe traffic!
-            ggml_tensor * cold_x3   = ggml_reshape_3d(c, cur, w.n_embd, 1, n_tokens);
-            ggml_tensor * cold_down = moe_experts(c, L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
-                                                  cold_x3, cold_sel, expert_nodes);
-            ggml_tensor * cold_sum  = ggml_inkling2_moe_masked_sum(c, cold_down, wsel, cold_sel, nullptr, /*out_f16=*/0);
-            expert_nodes->push_back(cold_sum);
+            const bool skip_cold = (w.hma->cap_base[(size_t) il] < 0) && (w.hma->gate[(size_t) il] != nullptr);
+            ggml_tensor * cold_sum = nullptr;
+            if (!skip_cold) {
+                // Cold picks on Strix Halo (concurrent): reduce locally to [n_embd, T] -> 5x less PCIe traffic!
+                ggml_tensor * cold_x3   = ggml_reshape_3d(c, cur, w.n_embd, 1, n_tokens);
+                ggml_tensor * cold_down = moe_experts(c, L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps,
+                                                      cold_x3, cold_sel, expert_nodes);
+                cold_sum = ggml_inkling2_moe_masked_sum(c, cold_down, wsel, cold_sel, nullptr, /*out_f16=*/0);
+                expert_nodes->push_back(cold_sum);
+            }
 
             // Hot picks + always-on gated shared expert on R9700 (concurrent with Strix Halo!)
             ggml_tensor * hot_down = nullptr;
@@ -654,10 +659,10 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
                 ggml_build_forward_expand(gf, sel);
                 ggml_build_forward_expand(gf, wsel);
                 ggml_build_forward_expand(gf, routes);
-                ggml_build_forward_expand(gf, cold_sum);  // kick off Strix Halo immediately!
+                if (cold_sum) ggml_build_forward_expand(gf, cold_sum);  // kick off Strix Halo immediately!
                 if (hot_down) ggml_build_forward_expand(gf, hot_down);
                 ggml_build_forward_expand(gf, shared);
-                if (!w.hma->disable_prefetch) prefetch_next_weights(c, gf, shared, il, w);
+                if (cold_sum && !w.hma->disable_prefetch) prefetch_next_weights(c, gf, shared, il, w);
             }
             ggml_tensor * routed = hot_down
                 ? ggml_inkling2_moe_masked_sum(c, hot_down, wsel, hot_sel, cold_sum, /*out_f16=*/0)

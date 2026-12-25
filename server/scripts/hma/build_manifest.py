@@ -103,6 +103,8 @@ def main():
     ap.add_argument("--max-per-layer", type=int, default=384)
     ap.add_argument("--uniform", action="store_true", help="Ablation: uniform slots per layer")
     ap.add_argument("--theta-cold", type=float, default=0.0, help="Global confidence gate theta_cold (0=lossless)")
+    ap.add_argument("--theta-hot", type=float, default=0.0, help="Optional dual-chip hot tail gate theta_hot (k>0)")
+    ap.add_argument("--cold-skip-cov", type=float, default=1.01, help="Set cap_base=-1 (static cold_skip) on layers with hot pick coverage >= this")
     ap.add_argument("--theta-scale-by-entropy", action="store_true",
                     help="Scale theta_cold gently per layer (slightly higher on peaked layers, lower on high-entropy layers)")
     ap.add_argument("--cap-base", type=int, default=0)
@@ -174,13 +176,18 @@ def main():
         if surr_data and il < len(surr_data):
             surr_row = surr_data[il]
 
+        th_h = args.theta_hot
+        if args.theta_scale_by_entropy and th_h > 0.0:
+            th_h = round(th_h * (0.75 if il <= 2 else (0.90 + 0.25 * max(0.0, min(1.0, (cov - 0.55) / 0.35)))), 4)
+        cb = -1 if (cov >= args.cold_skip_cov and il > 2) else args.cap_base
         layers.append({
             "layer": il,
             "hot_experts": hot_lists[il],
             "surrogate_slot": surr_row,
             "theta_cold": th,
-            "cap_base": args.cap_base,
-            "cap_per_tok": args.cap_per_tok,
+            "theta_hot": th_h,
+            "cap_base": cb,
+            "cap_per_tok": 0 if cb < 0 else args.cap_per_tok,
         })
 
     manifest = {

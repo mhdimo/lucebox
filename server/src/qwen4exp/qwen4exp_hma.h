@@ -34,6 +34,7 @@ public:
     std::vector<ggml_tensor *> lut_surr;
     std::vector<int>   hot_counts;
     std::vector<float> theta_cold;
+    std::vector<float> theta_hot;
     std::vector<int>   cap_base;
     std::vector<int>   cap_per_tok;
 

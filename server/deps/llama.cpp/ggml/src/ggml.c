@@ -9824,7 +9824,8 @@ struct ggml_tensor * ggml_moe_hma_routes(
         float                 theta_cold,
         int                   cap_base,
         int                   cap_per_tok,
-        int                   flags) {
+        int                   flags,
+        float                 theta_hot) {
     GGML_ASSERT(sel && sel->type == GGML_TYPE_I32);
     GGML_ASSERT(wsel && wsel->type == GGML_TYPE_F32);
     GGML_ASSERT(lut_surr && lut_surr->type == GGML_TYPE_I32 && lut_surr->ne[1] == 2);
@@ -9840,6 +9841,7 @@ struct ggml_tensor * ggml_moe_hma_routes(
     ggml_set_op_params_i32(result, 2, cap_base);
     ggml_set_op_params_i32(result, 3, cap_per_tok);
     ggml_set_op_params_i32(result, 4, flags);
+    ggml_set_op_params_f32(result, 5, theta_hot);
     return result;
 }
 

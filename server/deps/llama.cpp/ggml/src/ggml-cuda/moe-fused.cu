@@ -973,7 +973,8 @@ static __global__ void moe_hma_routes_kernel(
         const int32_t * __restrict__ lut_surr, const int n_expert,
         int32_t       * __restrict__ dst,      const int64_t dst_slice_stride,
         const int n_used, const int n_tokens,
-        const float theta_cold, const int cap_base, const int cap_per_tok, const int flags) {
+        const float theta_cold, const int cap_base, const int cap_per_tok, const int flags,
+        const float theta_hot) {
     // Max pairs for decode/verify: 16 * 16 = 256 (Qwen4Exp uses 10 * <=8 = 80)
     constexpr int kMaxPairs = 128;
     __shared__ int32_t sh_hot[kMaxPairs];
@@ -998,10 +999,16 @@ static __global__ void moe_hma_routes_kernel(
 
         const bool valid = (e >= 0 && e < n_expert);
         const int32_t slot = valid ? lut[e] : -1;
+        const bool skip_cold = (cap_base < 0);
         if (slot >= 0) {
-            sh_hot[idx]  = slot;
-            sh_cold[idx] = -1;
-        } else if (!valid || (theta_cold > 0.0f && w < theta_cold)) {
+            if (k > 0 && theta_hot > 0.0f && w < theta_hot) {
+                sh_hot[idx]  = -1;
+                sh_cold[idx] = -1;
+            } else {
+                sh_hot[idx]  = slot;
+                sh_cold[idx] = -1;
+            }
+        } else if (!valid || skip_cold || (k > 0 && theta_cold > 0.0f && w < theta_cold)) {
             sh_cold[idx] = -1;
             sh_hot[idx]  = (use_surr && valid) ? surr[e] : -1;
         } else {
@@ -1011,8 +1018,8 @@ static __global__ void moe_hma_routes_kernel(
     }
     __syncthreads();
 
-    // Speculative batch-union cold cap (only when verifying T > 1 and cap > 0)
-    const int cap = (n_tokens > 1 && (cap_base > 0 || cap_per_tok > 0))
+    // Batch-union cold cap (applies to both T=1 and T>1 when cap_base > 0 or cap_per_tok > 0)
+    const int cap = (cap_base >= 0 && (cap_base > 0 || cap_per_tok > 0))
         ? (cap_base + cap_per_tok * n_tokens) : 0;
     if (cap > 0 && threadIdx.x == 0) {
         int32_t * uid    = sh_uid;
@@ -1346,6 +1353,7 @@ void ggml_cuda_op_moe_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         const int   cap_base   = ggml_get_op_params_i32(dst, 2);
         const int   cap_per    = ggml_get_op_params_i32(dst, 3);
         const int   flags      = ggml_get_op_params_i32(dst, 4);
+        const float theta_hot  = ggml_get_op_params_f32(dst, 5);
         GGML_ASSERT(ggml_is_contiguous(dst) && dst->type == GGML_TYPE_I32 && dst->ne[2] == 2);
         const int n_used   = (int) sel->ne[0];
         const int n_tokens = (int) sel->ne[1];
@@ -1355,7 +1363,7 @@ void ggml_cuda_op_moe_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             (const float   *) wsel->data,     (int64_t) (wsel->nb[1] / sizeof(float)),
             (const int32_t *) lut_surr->data, (int) lut_surr->ne[0],
             (int32_t       *) dst->data,      (int64_t) (dst->nb[2]  / sizeof(int32_t)),
-            n_used, n_tokens, theta_cold, cap_base, cap_per, flags);
+            n_used, n_tokens, theta_cold, cap_base, cap_per, flags, theta_hot);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

@@ -44,6 +44,7 @@ bool Qwen4ExpHmaState::init(ggml_backend_t target, Qwen4ExpWeights & w, const st
     lut_surr.assign((size_t) nl, nullptr);
     hot_counts.assign((size_t) nl, 0);
     theta_cold.assign((size_t) nl, 0.0f);
+    theta_hot.assign((size_t) nl, 0.0f);
     cap_base.assign((size_t) nl, 0);
     cap_per_tok.assign((size_t) nl, 0);
 
@@ -54,6 +55,7 @@ bool Qwen4ExpHmaState::init(ggml_backend_t target, Qwen4ExpWeights & w, const st
     for (int il = 0; il < nl; ++il) {
         const auto & lm = manifest.layers[(size_t) il];
         theta_cold[(size_t) il]  = lm.theta_cold;
+        theta_hot[(size_t) il]   = lm.theta_hot;
         cap_base[(size_t) il]    = lm.cap_base;
         cap_per_tok[(size_t) il] = lm.cap_per_tok;
         const Qwen4ExpLayer & L = w.layers[(size_t) il];
@@ -168,17 +170,20 @@ bool Qwen4ExpHmaState::init(ggml_backend_t target, Qwen4ExpWeights & w, const st
 
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     int min_h = ne, max_h = 0;
-    float max_th = 0.0f;
+    float max_th = 0.0f, max_th_h = 0.0f;
+    int n_skip = 0;
     for (int il = 0; il < nl; ++il) {
         min_h = std::min(min_h, hot_counts[(size_t) il]);
         max_h = std::max(max_h, hot_counts[(size_t) il]);
         max_th = std::max(max_th, theta_cold[(size_t) il]);
+        max_th_h = std::max(max_th_h, theta_hot[(size_t) il]);
+        if (cap_base[(size_t) il] < 0) n_skip++;
     }
     std::fprintf(stderr,
                  "[qwen4exp-hma] loaded %s in %.2fs: %zu hot experts (min=%d avg=%.1f max=%d / %d, %.2f GiB on target), "
-                 "max_theta=%.3f flags=%d prefetch=%s ahead=%s overlay_tensors=%d\n",
+                 "max_th_c=%.3f max_th_h=%.3f cold_skip=%d flags=%d prefetch=%s ahead=%s overlay_tensors=%d\n",
                  hma_dir.c_str(), el, total_hot_experts, min_h, (double) total_hot_experts / nl, max_h, ne,
-                 (double) hot_bytes / (1ull << 30), max_th, route_flags,
+                 (double) hot_bytes / (1ull << 30), max_th, max_th_h, n_skip, route_flags,
                  disable_prefetch ? "off" : "on", disable_ahead ? "off" : "on", applied);
     return true;
 }

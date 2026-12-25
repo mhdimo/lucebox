@@ -3010,7 +3010,8 @@ extern "C" {
             float                 theta_cold,
             int                   cap_base,
             int                   cap_per_tok,
-            int                   flags);
+            int                   flags,
+            float                 theta_hot);
 
         GGML_API struct ggml_tensor * ggml_moe_combine_lanes(
             struct ggml_context * ctx,

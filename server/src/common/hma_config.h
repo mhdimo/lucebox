@@ -24,6 +24,7 @@ struct HmaLayerManifest {
     std::vector<int32_t> hot_experts;     // [H_l] expert ids resident on fast target GPU (non-uniform!)
     std::vector<int32_t> surrogate_slot;  // [n_expert] hot slot [0..H_l-1] for pruned cold expert e, or -1
     float theta_cold = 0.0f;              // confidence gate: cold picks with w < theta_cold are pruned/redirected
+    float theta_hot  = 0.0f;              // optional dual-chip tail gate: hot picks (k>0) with w < theta_hot are pruned
     int cap_base     = 0;                 // speculative batch-union cold cap: cap = cap_base + cap_per_tok * T
     int cap_per_tok  = 0;
 };

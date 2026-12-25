@@ -358,6 +358,19 @@ static void moe_router(ggml_context * c, ggml_tensor * cur, const Qwen4ExpLayer 
     ggml_tensor * probs3 = ggml_reshape_3d(c, probs, 1, w.n_expert, n_tokens);
     *wsel = ggml_reshape_2d(c, ggml_get_rows(c, probs3, *sel), w.n_expert_used, n_tokens);
     *wsel = ggml_div(c, *wsel, ggml_clamp(c, ggml_sum_rows(c, *wsel), 6.103515625e-5f, INFINITY));
+    if (w.route_capture) {
+        const int il = layer_index(L, w);
+        if (il >= 0 && il < w.n_layer) {
+            if ((int) w.route_capture->sel_t.size() != w.n_layer) {
+                w.route_capture->sel_t.assign((size_t) w.n_layer, nullptr);
+                w.route_capture->wsel_t.assign((size_t) w.n_layer, nullptr);
+            }
+            ggml_set_output(*sel);
+            ggml_set_output(*wsel);
+            w.route_capture->sel_t[(size_t) il] = *sel;
+            w.route_capture->wsel_t[(size_t) il] = *wsel;
+        }
+    }
 }
 
 // The shared expert, [n_embd, T], and its gate logit, [1, T], before the sigmoid.
@@ -3186,7 +3199,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     const int64_t kv_len = pos0 + n_tokens;
     // Split prompt chunks without an MTP hidden capture (classic expert-offload split only;
     // replica split and KV-only overflow keep all experts on GPU 0).
-    const bool pipeline = experts_offloaded && !verify && T >= 1024;
+    const bool pipeline = experts_offloaded && !verify && T >= 1024 && !w.route_capture;
     // Give a new stable graph at least one full 256-token generation window.
     // The fixed mask excludes its padded tail, while the stable K/V views and
     // set_rows index keep every graph pointer and property unchanged.
@@ -3542,6 +3555,25 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     }
     // A split prompt chunk's temporaries grow with its position, and the target's pool keeps every block it frees:
     // a long prompt would leave each chunk's behind until the device runs out. Release them after the chunk.
+    if (w.route_capture && w.route_capture->on_layer) {
+        std::vector<int32_t> sel_host;
+        std::vector<float>   wsel_host;
+        for (int il = 0; il < w.n_layer; ++il) {
+            if (il >= (int) w.route_capture->sel_t.size()) break;
+            ggml_tensor * st = w.route_capture->sel_t[(size_t) il];
+            ggml_tensor * wt = w.route_capture->wsel_t[(size_t) il];
+            if (!st || !wt || !st->data || !wt->data) continue;
+            const int n_u = (int) st->ne[0];
+            const int n_t = (int) st->ne[1];
+            sel_host.resize((size_t) n_u * (size_t) n_t);
+            wsel_host.resize((size_t) n_u * (size_t) n_t);
+            ggml_backend_tensor_get(st, sel_host.data(), 0, sel_host.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(wt, wsel_host.data(), 0, wsel_host.size() * sizeof(float));
+            w.route_capture->on_layer(il, sel_host.data(), wsel_host.data(), n_u, n_t);
+        }
+        w.route_capture->sel_t.clear();
+        w.route_capture->wsel_t.clear();
+    }
     if (split && T > kSplitShortRows) ggml_backend_cuda_trim_pool(backend);
     cache.ple_prev = inputs->ple_prev;
     // Commit only after the graph computed: a failed compute must not mark blocks the kernel never pooled.

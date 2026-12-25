@@ -151,3 +151,17 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
   - **ConfGate+Cap + Cold-to-Hot Surrogate (no adapt):** `Prose 88.95% (KL 0.2027)` | `Code 76.95% (L2 0.1789, KL 1.7424)` *(protects Code, but leaves unadapted tail projection mismatch)*.
   - **Full HMA (ConfGate + UnionCap + Surrogate + Prose-only CV $O(1)$ ridge, `a_sh=0.02, a_hot=0.8`):** **`Prose 91.15% (KL 0.1107, -45% KL)` | `Code 78.30% (+2.55% vs static, KL 1.5595, -28% KL)`** — proves routing and $O(1)$-VRAM weight adaptation are strictly complementary.
   - **Negative ablations ruled out:** Blind Cold-Free (`5.85%` Code acc) and Cold Merging 48→16 (`31.82%` Code acc) both fail catastrophically under domain shift; `CAP = 4 < B = 5` starved 1/5 Code tokens (`-4.2%`), proving batch-union cap $C_l$ must scale with verify width $B$ ($C_l \ge B$ on specialist layers).
+
+---
+
+## Run 03 — Fair `main` Baselines on Qwen 3.8 Flash-Next (HIP Graphs ON + Prose-Calibrated `--expert-placement`)
+
+### Hypothesis (committed BEFORE running)
+- **Setup:** Built `luce_server` with `-DGGML_HIP_GRAPHS=ON` (matching `server/docs/QWEN4EXP.md` production guidance for retained MTP draft/verify graphs). Strictly disjoint datasets: **Prose-only calibration** from WikiText-2 `train` (`32,768` tokens → `routes_prose.csv`), evaluated on held-out **HumanEval (64)**, **GSM8K (64)**, **MATH-500 (32)**, **WikiText-2 `test` Perplexity (`2,048` tokens)**, plus short / 4K / 16K TTFT & decode speed.
+- **Expected `main` baseline speeds & accuracy:**
+  1. `main_default` (`qwen-next-r9700-strix`, 0 hot experts on R9700, HIP Graphs ON):
+     - Expect MTP short decode **~74–82 tok/s** (slightly faster than Run 01's `70.8 tok/s` due to HIP Graph replay), `T=1` AR **~59–64 tok/s**, 16K prefill ~1,750–1,850 tok/s, 16K decode ~44–52 tok/s.
+     - Expect strong baseline accuracy: HumanEval ~85–95%, GSM8K ~85–95%, MATH-500 ~55–75% (non-thinking concise mode), WikiText-2 test PPL ~5–8.
+  2. `main` + `--expert-placement routes_prose.csv` (`8 GiB` default budget and `18 GiB` max budget):
+     - Expect **modest** gains only (~+5% to +15% → ~80–92 tok/s MTP, ~64–74 tok/s AR) because `main`'s `Qwen4ExpHotSet` uses uniform slots across all 48 layers, copies `[n_embd, n_lanes, T]` hot outputs over PCIe to Strix Halo to combine, still launches `moe_prefetch_kernel` / `moe_prefetch_rows_kernel` / `k_wake_hold`, and **cannot break Wall 1** (speculative `B=3..5` verify still fires many distinct cold experts per layer even at 25% hot capacity).
+- **Expected per-layer routing skewness (`prose_stats.json`):** Expect pronounced layer-to-layer entropy variation across the 48 layers (some layers sharply Zipf-peaked where 64–128 experts cover >70% of picks, others flatter), validating non-uniform per-layer hot allocation for Phase 3.

@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <functional>
 #include <vector>
 
 namespace luce::common {
@@ -212,6 +213,13 @@ struct Qwen4ExpKeptTargetPlan {
     size_t                        ple_file_size      = 0;
 };
 
+// Opt-in, zero-overhead-when-null callback for offline HMA profiling (routing stats / weights).
+struct Qwen4ExpRouteCapture {
+    std::vector<ggml_tensor *> sel_t;   // [n_layer] set during graph build
+    std::vector<ggml_tensor *> wsel_t;  // [n_layer] set during graph build
+    std::function<void(int il, const int32_t * sel, const float * wsel, int n_used, int n_tokens)> on_layer;
+};
+
 struct Qwen4ExpWeights {
     bool gfx1151 = false;  // Cache profile support at load, before any allocation.
     bool qsa = false;      // The QSA kernels run on the target device (gfx1151, RDNA4).
@@ -258,6 +266,8 @@ struct Qwen4ExpWeights {
     // runs ~replica_split_pct% on GPU 0 and ~(100-replica_split_pct)% on GPU 1 concurrently.
     bool                       replica_split     = false;
     int                        replica_split_pct = 68;
+    // Opt-in offline profiling hook (always nullptr in normal serving -> zero overhead).
+    mutable Qwen4ExpRouteCapture * route_capture = nullptr;
     ggml_context *             replica_ctx       = nullptr;
     ggml_tensor *              split_hot_lut     = nullptr;
     std::string                ple_source_path;  // actual file backing ple_reader (explicit --ple or discovered shard)

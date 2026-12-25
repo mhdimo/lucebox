@@ -46,10 +46,10 @@ def query_rocm_vram_gib():
 
 
 def parse_timeline_jsonl(path):
-    """Aggregate LUCE_SPLIT_TIMELINE JSONL into steady-state decode/verify metrics + per-layer summary."""
+    """Aggregate LUCE_SPLIT_TIMELINE JSONL into steady-state decode/verify metrics."""
     if not path or not os.path.exists(path):
         return None
-    steps = []
+    recs = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for ln in f:
             ln = ln.strip()
@@ -59,50 +59,45 @@ def parse_timeline_jsonl(path):
                 obj = json.loads(ln)
             except json.JSONDecodeError:
                 continue
-            # Filter to decode / verify steps (small n_nodes or short GPU span < 200ms)
-            if obj.get("span_ms", 9999) < 200.0 and obj.get("span_ms", 0) > 1.0:
-                steps.append(obj)
-    if not steps:
-        return {"n_steps": 0}
-
-    # Skip first 3 warmup steps if enough steps exist
-    steady = steps[3:] if len(steps) > 8 else steps
-    # Take last 20 steady-state steps for clean median
-    tail = steady[-20:]
-
-    def med(key, default=0.0):
-        vals = [float(s.get(key, default)) for s in tail if key in s]
-        return round(statistics.median(vals), 3) if vals else default
-
-    # Group by backend stats if present in format {"backends": [...], "transfers_ms": ..., "layers": ...}
-    out = {
-        "n_steps_total": len(steps),
+            if 1.0 < obj.get("wall_ms", 0.0) < 150.0 and obj.get("n_splits", 0) >= 50:
+                recs.append(obj)
+    if not recs:
+        return {"n_steps_total": 0}
+    tail = recs[-25:] if len(recs) > 25 else recs
+    spans, r_act, r_mmid, r_idle, s_act, s_mmid, x_ms, x_mb = [], [], [], [], [], [], [], []
+    for d in tail:
+        sp = d.get("splits") or []
+        if not sp:
+            continue
+        t0 = min(x["s"] for x in sp if x.get("s", -1) >= 0)
+        t1 = max(x["e"] for x in sp if x.get("e", -1) >= 0)
+        span = max(1e-6, t1 - t0)
+        spans.append(span)
+        ra = sum(x["dur"] for x in sp if x["b"] == 0)
+        rm = sum(x["dur"] for x in sp if x["b"] == 0 and x.get("mmid"))
+        sa = sum(x["dur"] for x in sp if x["b"] == 1)
+        sm = sum(x["dur"] for x in sp if x["b"] == 1 and x.get("mmid"))
+        xm = sum(x["cdur"] for x in sp if x.get("cdur", 0) > 0)
+        xb = sum(x["cb"] for x in sp if x.get("cb", 0) > 0) / (1024 * 1024)
+        r_act.append(ra); r_mmid.append(rm); r_idle.append(max(0.0, span - ra))
+        s_act.append(sa); s_mmid.append(sm); x_ms.append(xm); x_mb.append(xb)
+    span_med = statistics.median(spans)
+    return {
+        "n_steps_total": len(recs),
         "n_steps_sampled": len(tail),
-        "span_ms_med": med("span_ms"),
-        "transfers_ms_med": med("transfers_ms"),
-        "transfer_mib_med": round(med("transfer_bytes") / (1024 * 1024), 3) if any("transfer_bytes" in s for s in tail) else 0.0,
+        "n_splits_med": int(statistics.median(d["n_splits"] for d in tail)),
+        "span_ms_med": round(span_med, 3),
+        "gpu0_active_ms_med": round(statistics.median(r_act), 3),
+        "gpu0_mmid_ms_med": round(statistics.median(r_mmid), 3),
+        "gpu0_idle_ms_med": round(statistics.median(r_idle), 3),
+        "gpu0_active_pct": round(100.0 * statistics.median(r_act) / span_med, 1),
+        "gpu0_idle_pct": round(100.0 * statistics.median(r_idle) / span_med, 1),
+        "gpu1_active_ms_med": round(statistics.median(s_act), 3),
+        "gpu1_mmid_ms_med": round(statistics.median(s_mmid), 3),
+        "gpu1_active_pct": round(100.0 * statistics.median(s_act) / span_med, 1),
+        "transfers_ms_med": round(statistics.median(x_ms), 3),
+        "transfer_mib_med": round(statistics.median(x_mb), 3),
     }
-    # Extract per-backend active/idle if present
-    for b_idx in (0, 1):
-        act_vals, idle_vals, mmid_vals = [], [], []
-        for s in tail:
-            bks = s.get("backends") or []
-            if len(bks) > b_idx:
-                b = bks[b_idx]
-                act_vals.append(float(b.get("active_ms", 0.0)))
-                idle_vals.append(float(b.get("idle_ms", 0.0)))
-                mmid_vals.append(float(b.get("mmid_ms", 0.0)))
-        if act_vals:
-            out[f"gpu{b_idx}_active_ms_med"] = round(statistics.median(act_vals), 3)
-            out[f"gpu{b_idx}_idle_ms_med"] = round(statistics.median(idle_vals), 3)
-            out[f"gpu{b_idx}_mmid_ms_med"] = round(statistics.median(mmid_vals), 3)
-            if out["span_ms_med"] > 0:
-                out[f"gpu{b_idx}_active_pct"] = round(100.0 * out[f"gpu{b_idx}_active_ms_med"] / out["span_ms_med"], 1)
-                out[f"gpu{b_idx}_idle_pct"] = round(100.0 * out[f"gpu{b_idx}_idle_ms_med"] / out["span_ms_med"], 1)
-
-    # Also save last steady step raw record for per-layer inspection if present
-    out["sample_step"] = tail[-1]
-    return out
 
 
 def parse_mtp_stats_from_log(log_path):

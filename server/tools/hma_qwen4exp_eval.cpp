@@ -142,7 +142,8 @@ int main(int argc, char ** argv) {
 
     const std::string model_path = argv[1];
     std::string profile_path, eval_path, out_csv, out_stats, save_ref, cmp_ref, out_json, placement_csv;
-    int max_tokens = 2048;
+    int profile_tokens = 32768;
+    int eval_tokens = 2048;
     int chunk = 512;
     int batch = 4;
     int target_gpu = 0;
@@ -157,7 +158,9 @@ int main(int argc, char ** argv) {
         };
         if (a == "--profile-prose") profile_path = next();
         else if (a == "--eval-ppl") eval_path = next();
-        else if (a == "--tokens") max_tokens = std::atoi(next().c_str());
+        else if (a == "--tokens") { int v = std::atoi(next().c_str()); profile_tokens = v; eval_tokens = v; }
+        else if (a == "--profile-tokens") profile_tokens = std::atoi(next().c_str());
+        else if (a == "--eval-tokens") eval_tokens = std::atoi(next().c_str());
         else if (a == "--chunk") chunk = std::atoi(next().c_str());
         else if (a == "--batch") batch = std::atoi(next().c_str());
         else if (a == "--target-gpu") target_gpu = std::atoi(next().c_str());
@@ -190,7 +193,7 @@ int main(int argc, char ** argv) {
     Qwen4ExpWeights w;
     w.expert_backend = exp_backend;
     auto t0 = std::chrono::steady_clock::now();
-    if (!load_qwen4exp_gguf(model_path, backend, w, /*mtp_override=*/"0")) {
+    if (!load_qwen4exp_gguf(model_path, backend, w, /*mtp_override=*/"")) {
         std::fprintf(stderr, "[hma_eval] load_qwen4exp_gguf failed\n");
         return 1;
     }
@@ -220,7 +223,7 @@ int main(int argc, char ** argv) {
         std::string txt = read_text_file(profile_path);
         if (txt.empty()) { std::fprintf(stderr, "[hma_eval] Empty/missing file: %s\n", profile_path.c_str()); return 1; }
         std::vector<int32_t> ids = tok.encode(txt, /*match_control=*/false);
-        if ((int) ids.size() > max_tokens) ids.resize((size_t) max_tokens);
+        if ((int) ids.size() > profile_tokens) ids.resize((size_t) profile_tokens);
         const int N = (int) ids.size();
         std::fprintf(stderr, "[hma_eval] Profiling %d Prose tokens in chunks of %d (seq_len=2048 resets)...\n", N, chunk);
 
@@ -338,7 +341,7 @@ int main(int argc, char ** argv) {
         std::string txt = read_text_file(eval_path);
         if (txt.empty()) { std::fprintf(stderr, "[hma_eval] Empty/missing file: %s\n", eval_path.c_str()); return 1; }
         std::vector<int32_t> ids = tok.encode(txt, /*match_control=*/false);
-        if ((int) ids.size() > max_tokens + 1) ids.resize((size_t) max_tokens + 1);
+        if ((int) ids.size() > eval_tokens + 1) ids.resize((size_t) eval_tokens + 1);
         const int N = (int) ids.size() - 1;  // number of next-token predictions
         if (N <= 0) { std::fprintf(stderr, "[hma_eval] Too few tokens\n"); return 1; }
 
@@ -360,7 +363,7 @@ int main(int argc, char ** argv) {
 
         const int seq_window = 1024;
         Qwen4ExpCache cache;
-        if (!create_qwen4exp_cache(backend, w, seq_window + 32, cache, /*mtp=*/false, std::max(batch - 1, 1))) {
+        if (!create_qwen4exp_cache(backend, w, seq_window + 32, cache, /*mtp=*/true, std::max(batch - 1, 1))) {
             std::fprintf(stderr, "[hma_eval] create_qwen4exp_cache failed\n");
             return 1;
         }

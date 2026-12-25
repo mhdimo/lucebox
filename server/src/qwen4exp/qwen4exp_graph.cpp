@@ -365,10 +365,12 @@ static void moe_router(ggml_context * c, ggml_tensor * cur, const Qwen4ExpLayer 
                 w.route_capture->sel_t.assign((size_t) w.n_layer, nullptr);
                 w.route_capture->wsel_t.assign((size_t) w.n_layer, nullptr);
             }
-            ggml_set_output(*sel);
-            ggml_set_output(*wsel);
-            w.route_capture->sel_t[(size_t) il] = *sel;
-            w.route_capture->wsel_t[(size_t) il] = *wsel;
+            ggml_tensor * sc = ggml_cont(c, *sel);
+            ggml_tensor * wc = ggml_cont(c, *wsel);
+            ggml_set_output(sc);
+            ggml_set_output(wc);
+            w.route_capture->sel_t[(size_t) il] = sc;
+            w.route_capture->wsel_t[(size_t) il] = wc;
         }
     }
 }
@@ -3425,6 +3427,10 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     ggml_set_output(logits);
     ggml_set_name(logits, "logits");
     ggml_build_forward_expand(gf, logits);
+    if (w.route_capture) {
+        for (ggml_tensor * t : w.route_capture->sel_t)  if (t) ggml_build_forward_expand(gf, t);
+        for (ggml_tensor * t : w.route_capture->wsel_t) if (t) ggml_build_forward_expand(gf, t);
+    }
     // The final HC residual of every row feeds the MTP draft head. Appended after the logits so the logits path keeps
     // its node order; a row-selected prefill builds the other rows' FFN half on the side.
     ggml_tensor * hidden = nullptr;
@@ -3567,8 +3573,22 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
             const int n_t = (int) st->ne[1];
             sel_host.resize((size_t) n_u * (size_t) n_t);
             wsel_host.resize((size_t) n_u * (size_t) n_t);
-            ggml_backend_tensor_get(st, sel_host.data(), 0, sel_host.size() * sizeof(int32_t));
-            ggml_backend_tensor_get(wt, wsel_host.data(), 0, wsel_host.size() * sizeof(float));
+            if (ggml_is_contiguous(st)) {
+                ggml_backend_tensor_get(st, sel_host.data(), 0, sel_host.size() * sizeof(int32_t));
+            } else {
+                for (int t = 0; t < n_t; ++t) {
+                    ggml_backend_tensor_get(st, sel_host.data() + (size_t) t * (size_t) n_u,
+                                            (size_t) t * st->nb[1], (size_t) n_u * sizeof(int32_t));
+                }
+            }
+            if (ggml_is_contiguous(wt)) {
+                ggml_backend_tensor_get(wt, wsel_host.data(), 0, wsel_host.size() * sizeof(float));
+            } else {
+                for (int t = 0; t < n_t; ++t) {
+                    ggml_backend_tensor_get(wt, wsel_host.data() + (size_t) t * (size_t) n_u,
+                                            (size_t) t * wt->nb[1], (size_t) n_u * sizeof(float));
+                }
+            }
             w.route_capture->on_layer(il, sel_host.data(), wsel_host.data(), n_u, n_t);
         }
         w.route_capture->sel_t.clear();

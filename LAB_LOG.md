@@ -165,3 +165,35 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
   2. `main` + `--expert-placement routes_prose.csv` (`8 GiB` default budget and `18 GiB` max budget):
      - Expect **modest** gains only (~+5% to +15% → ~80–92 tok/s MTP, ~64–74 tok/s AR) because `main`'s `Qwen4ExpHotSet` uses uniform slots across all 48 layers, copies `[n_embd, n_lanes, T]` hot outputs over PCIe to Strix Halo to combine, still launches `moe_prefetch_kernel` / `moe_prefetch_rows_kernel` / `k_wake_hold`, and **cannot break Wall 1** (speculative `B=3..5` verify still fires many distinct cold experts per layer even at 25% hot capacity).
 - **Expected per-layer routing skewness (`prose_stats.json`):** Expect pronounced layer-to-layer entropy variation across the 48 layers (some layers sharply Zipf-peaked where 64–128 experts cover >70% of picks, others flatter), validating non-uniform per-layer hot allocation for Phase 3.
+
+### Actual Results (Run 03 — `main`, HIP Graphs ON, Qwen 3.8 Flash-Next `UD-Q4_K_XL` + MTP, `--max-ctx 65536`)
+
+#### 1. Prose-Only 48-Layer Routing Profile (`32,768` WikiText-2 `train` tokens in `30.2s` at `1,084 tok/s`)
+- **Top-128 / 512 experts (25.0% VRAM = ~17.9 GiB)** cover **`74.1%` of all picks** and **`77.6%` of total routing mass** across all 48 layers!
+- **Strong layer-to-layer skewness (`58.0%` to `92.7%` at Top-128):**
+  - Early lexical layers (`L00–L02, L06`): flattest (`58.0%–62.4%` at Top-128).
+  - Mid/QSA boundary & deep layers (`L15, L31, L43–L46`): sharply peaked (`82%–85%` at Top-128).
+  - Final layer `L47`: **`92.7%` picks / `93.8%` mass** at Top-128, **`100.0%`** at Top-192!
+
+#### 2. Held-Out Accuracy (`main_default_mtp`, greedy `temp=0`, non-thinking concise mode)
+| Benchmark | Domain | Score | Median Speed |
+|---|---|---:|---:|
+| **HumanEval (64)** | Coding (`pass@1` real Python execution) | **89.06% (57/64)** | 114.3 tok/s |
+| **GSM8K (64)** | Math (exact numeric match) | **89.06% (57/64)** | 94.3 tok/s |
+| **MATH-500 (32)** | Competition Math (normalized exact match) | **53.12% (17/32)** | 94.5 tok/s |
+| **WikiText-2 `test` (2,048 tok)** | Held-out Prose (exact teacher-forced PPL, `B=4`) | **PPL 28.47** (`NLL 3.349`) | `21.8s` |
+
+#### 3. Speed, TTFT, and GPU Timeline Across All `main` Baselines (HIP Graphs ON)
+| Config | Short Avg (Prose / Code / Math) | 4K / 16K Decode | 4K / 16K Cold TTFT | Splits | GPU Span | R9700 act (`mmid`) / idle | Strix act (**`mmid`**) | PCIe Xfer | Peak VRAM (R9700 / Strix) |
+|---|---:|---|---:|---:|---:|---|---|---:|---|
+| `main_default_mtp` (cold→warm) | **79.3 → 88.3 tok/s** (`64–71 / 81–90 / 93–104`) | 60–67 / 55–64 tok/s | 2.10s / 7.57s | 195 | 27.78 ms | 18.75 (`0.00`) / **9.06 ms (33%)** | 24.68 (**14.39 ms**) | 1.53 ms / 3.60 MiB | 10.9–14.5 / 74.4 GiB |
+| `main_default_ar` (`T=1`) | **59.39 tok/s** (`58.7 / 60.1 / 59.3`) | 57.0 / 56.4 tok/s | 1.91s / 6.89s | 195 | 18.80 ms | 16.95 (`0.00`) / 1.82 ms (10%) | 16.04 (**6.51 ms**) | 1.26 ms / 1.14 MiB | 10.6 / 74.1 GiB |
+| `main` + `--expert-placement` (`8 GiB`, MTP) | **89.40 tok/s** (`64.9 / 99.2 / 104.2`) | 69.6 / 63.5 tok/s | 1.98s / 6.95s | **291** | 29.08 ms | 23.78 (`3.68`) / 5.61 ms (19%) | 25.08 (**10.82 ms**) | **4.16 ms / 14.67 MiB** | 22.0 / 74.4 GiB |
+| `main` + `--expert-placement` (`8 GiB`, AR `T=1`) | **46.75 tok/s (-21%!)** (`45.8 / 47.7 / 46.8`) | 45.1 / 44.3 tok/s | 1.92s / 6.72s | **291** | 24.46 ms | 21.21 (`3.03`) / 3.26 ms (13%) | 20.39 (**4.01 ms**) | **2.39 ms / 4.89 MiB** | 22.0 / 74.4 GiB |
+| `main` + `--expert-placement` (`18 GiB` cap→11.6 GiB, MTP) | **90.38 tok/s** (`63.8 / 102.8 / 104.5`) | 69.6 / 61.0 tok/s | 1.97s / 6.91s | **291** | 30.49 ms | 24.81 (`4.43`) / 5.51 ms (18%) | 26.08 (**9.73 ms**) | **4.75 ms / 17.48 MiB** | 23.0 / 74.4 GiB |
+| `main` + `--expert-placement` (`18 GiB` cap→11.6 GiB, AR `T=1`) | **46.03 tok/s (-22%!)** (`44.9 / 46.9 / 46.3`) | 44.0 / 43.3 tok/s | 1.92s / 6.72s | **291** | 24.89 ms | 21.52 (`3.45`) / 3.39 ms (14%) | 19.92 (**3.22 ms**) | **2.46 ms / 5.83 MiB** | 23.0 / 74.4 GiB |
+
+#### Key Systems Discoveries from Run 03 (Why `main`'s Existing `--expert-placement` Fails!)
+1. **5× PCIe transfer blowup + 96 extra GPU sync splits:** `main`'s `ggml_moe_combine_lanes` copies `[n_embd, 10 lanes, T]` (`17.48 MiB` on MTP, `5.83 MiB` on AR) over PCIe to Strix Halo just to combine hot + cold outputs, inflating splits `195 -> 291` and **slowing down `T=1` AR by `-22%` (`59.4 -> 46.0 tok/s`)!** Switching to local R9700 combine (`ggml_inkling2_moe_masked_sum`) eliminates all 96 extra splits and cuts PCIe traffic 5×.
+2. **`chunk-auto` starved hot experts:** Default `chunk=16384` reserved ~9 GiB on R9700 for prefill workspace, capping hot experts at only `83/512` (`11.63 GiB`) even when `LUCE_EXPERT_BUDGET_MB=18432` was requested.
+3. **Wall 1 + Non-`mmid` Strix overhead:** Even with `11.63 GiB` hot experts, Strix `mmid` only dropped `-32%` on MTP (`14.39 -> 9.73 ms`), AND Strix still burned **`16.4 ms` of non-`mmid` overhead** (`moe_prefetch_rows_kernel` + `k_wake_hold` + `combine_lanes`), while R9700 burned `4.5 ms` of `moe_prefetch_kernel`.

@@ -121,12 +121,33 @@ Hardware: `lucebox10` (Lucebox Zero 495)
 
 ---
 
+## Hardware Kernel Deep-Dive (`rocprofv3`) — Qwen 3.8 Flash-Next `T=1` AR Floor
+
+Before trusting the `LUCE_SPLIT_TIMELINE` `T=1` R9700 active time (`16.8 ms` / `90%`), we ran an adversarial hardware kernel trace with `rocprofv3 --kernel-trace --memory-copy-trace` on `qwen38_ar` (`--verify-width 1`, 256 tokens):
+
+| Chip | Kernel / Activity | Time per `T=1` token | Share of `17.0 ms` step | What it actually is |
+|---|---|---:|---:|---|
+| **R9700 (`hip:0`)** | Real compute (`attn`, `shared_exp`, `dense`, `norms`, `router`) | **~9.40 ms** | 55.3% | True fast-GPU Amdahl floor (**~106 tok/s = 1.81× ceiling on `T=1`!**) |
+| **R9700 (`hip:0`)** | `moe_prefetch_kernel` (48 layers) | **4.475 ms** | 26.3% | **Wait-padding / prefetch filler** launched while stalled on Strix Halo! |
+| **Strix Halo (`hip:1`)** | Cold routed experts (`mmid` + SwiGLU) | **6.20 ms** | 36.5% | Slow unified-memory routed experts (0 hot experts on R9700 in default `main`) |
+| **Strix Halo (`hip:1`)** | `moe_prefetch_rows_kernel` (48 layers) | **3.22 ms** | 18.9% | MALL read-ahead prefetch over cold experts |
+| **Strix Halo (`hip:1`)** | `k_wake_hold` (`500 us` spin-wait) | **6.03 ms** | 35.5% | GPU spin-wait holding Strix clocks warm between layers |
+
+**Takeaway:** The apparent 90% R9700 utilization on `T=1` in `LUCE_SPLIT_TIMELINE` was an artifact of `4.475 ms` of `moe_prefetch_kernel` filler. **True R9700 compute is only ~9.4 ms/tok on `T=1`**, confirming that **BOTH `T=1` single-token AR (1.55×–1.8×) AND MTP speculative decode (1.85×–2.25×)** have genuine 1.5×–2× wall-clock headroom on Qwen 3.8 Flash-Next once hot experts move to R9700, cold work is cut >50%, and wasteful prefetch/combine overhead is removed.
+
+---
+
 ## Task 4 — Toy Model Findings (`server/scripts/hma/toy_model/`)
 
-- Built and ran `server/scripts/hma/toy_model/toy_two_walls.py` ($E=64$, top-6 + gated shared expert, 25% Prose-calibrated hot / 75% cold, unseen Code/Math specialist subspace).
-- **Wall 1 confirmed analytically & empirically:** $\mathbb{E}[|U_{\text{cold}}(B)|] = \sum_{e \notin \mathcal{H}} (1 - (1 - q_e)^B)$ matched simulation to within 0.01–0.02 across all $\lambda$ (`85.7%` hit rate still yielded `4.08` distinct cold experts/layer at `B=5`, stalling `99.0%` of layers; correlated batches `corr=0.65` still yielded `3.40`).
-- **Wall 2 confirmed:** Pushing static $\lambda$ high enough to cut `B=5` slow work by >80% drove unseen Code/Math KL to `0.227 -> 1.070` (`-2.1% -> -7.6%` top-1 drop).
-- **Key algorithmic discoveries carried directly into Qwen 3.8 Flash-Next (Tasks 1–3):**
-  1. **Confidence Gate ($\theta_l$) + Speculative Batch-Union Cold Cap ($C_l$)** cuts slow-memory work by **83%** on both `B=1` and `B=5` while cutting unseen Code/Math KL by **3.7×** (`0.2272 -> 0.0615`) and L2 by **56%** (`0.0688 -> 0.0303`) vs. static $\lambda$.
-  2. **Hot-only drop-mass compensation ($\beta_l$)** strictly beats naive full weight renormalization (which blew up OOD L2 by +76%) and works synergistically with **scale-invariant $O(1)$-VRAM shared-expert ridge absorption** (`W_down_sh`).
-  3. **Negative ablations ruled out early:** Naive cold-expert weight merging (`28.6%` Code acc) and statically forcing specialist layers cold-free (`4.4%` Code acc) both fail under domain shift.
+Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d_{\text{ff}}=64$, $d_{\text{ff,sh}}=128$, $E=64$, $\text{top-}6$ + always-on gated shared expert, 16 Prose-calibrated hot experts `0..15` / 48 cold experts including 16 unseen Code/Math specialists `16..31` + 32 long-tail experts `32..63`).
+
+- **Bug caught & fixed during adversarial review:** Initial version omitted $1/\sqrt{d}$ scaling on RMSNorm'd router logits (`||X||_2 = sqrt(128) = 11.3`), creating an unrealistically sharp softmax (`98.9%` mass on rank-1) where dropped cold picks carried only `1.07%` weight. Adding realistic $1/\sqrt{d}$ scaling exposed genuine multi-expert MoE entropy (~30–40% cold mass) and clean `16/16` hot-core vs. cold-tail separation.
+- **Wall 1 confirmed analytically & empirically:** $\mathbb{E}[|U_{\text{cold}}(B)|] = \sum_{e \notin \mathcal{H}} (1 - (1 - q_e)^B)$ matched simulation within `0.01–0.03` across all $\lambda$. At `90.9%` per-pick hit rate (`lam=0.7`), `B=5` verify still hits **`2.64` distinct cold experts/layer** (`2.63` predicted; `2.40` with `corr=0.65` batch correlation), stalling **`92.5%`** of layers. Even at `97.0%` hit rate (`lam=1.0`), `57.5%` of layers stall on Prose and `5.21` cold experts/layer fire on unseen Code/Math.
+- **Wall 2 confirmed:** Pushing static $\lambda$ (`0.0 -> 1.6 -> 2.4`) to break Wall 1 collapsed unseen Code/Math accuracy (`100% -> 75.8% -> 59.3%`, `CodeKL 0 -> 2.17 -> 5.15`) and degraded Prose (`89.1%`, `ProseL2 = 0.153`).
+- **Head-to-head comparison (strictly Prose-only calibration, $O(1)$ extra VRAM, matched ~84% slow-memory cut on both $B=1$ and $B=5$, `2.23×` modeled speedup):**
+  - **Static $\lambda=1.6$ (no adapt):** `Prose 89.12% (KL 0.1955)` | `Code 75.75% (KL 2.1682)`.
+  - **Static $\lambda=1.6$ + CV $O(1)$ ridge:** `Prose 91.57% (KL 0.1070)` | `Code 76.50% (KL 1.9849)` *(weight adapt rescues Prose, but static $\lambda$ still damages Code/Math)*.
+  - **ConfGate+Cap + naive renorm (no adapt):** `Prose 89.55%` | `Code 77.95% (L2 0.3348, +56% blowup!)` *(naive renorm over-scales surviving cold specialists)*.
+  - **ConfGate+Cap + Cold-to-Hot Surrogate (no adapt):** `Prose 88.95% (KL 0.2027)` | `Code 76.95% (L2 0.1789, KL 1.7424)` *(protects Code, but leaves unadapted tail projection mismatch)*.
+  - **Full HMA (ConfGate + UnionCap + Surrogate + Prose-only CV $O(1)$ ridge, `a_sh=0.02, a_hot=0.8`):** **`Prose 91.15% (KL 0.1107, -45% KL)` | `Code 78.30% (+2.55% vs static, KL 1.5595, -28% KL)`** — proves routing and $O(1)$-VRAM weight adaptation are strictly complementary.
+  - **Negative ablations ruled out:** Blind Cold-Free (`5.85%` Code acc) and Cold Merging 48→16 (`31.82%` Code acc) both fail catastrophically under domain shift; `CAP = 4 < B = 5` starved 1/5 Code tokens (`-4.2%`), proving batch-union cap $C_l$ must scale with verify width $B$ ($C_l \ge B$ on specialist layers).

@@ -80,3 +80,15 @@ Hardware: `lucebox10` (Lucebox Zero 495)
 - **Wall 1 is glaring on speculative verification:** Verify step time explodes linearly with draft width (`17.0 ms` at `T=1` → `25.6 ms` at `T=2` → `32.7 ms` at `T=3` → `40.6 ms` at `T=4`), forcing the adaptive MTP controller down to `k=1..2` (only 1.21× over AR despite 64–70% acceptance and 0.9 ms drafting!). Cutting Strix Halo MoE work by >50% (plus using the ~20 GiB of unused R9700 VRAM!) can unlock **~1.7×–2.2× speculative decode speedup** (from 70.8 → ~120–155 tok/s).
 - **However, on single-token (`T=1`) decode:** R9700's own 48-layer non-MoE work (GDN/QSA + 4-stream HC + shared expert + router) already takes **16.76 ms** out of **18.55 ms** (90.4% active), while Strix Halo `MUL_MAT_ID` is only 6.07 ms—so single-token `T=1` Amdahl ceiling from cutting Strix Halo alone is only **~1.05×–1.10×** (unless R9700 compute is also reduced or we look at DeepSeek V4.1 Flash).
 - **Next:** Measure DeepSeek V4.1 Flash (`LuceDS41-128G`) to complete our 3-model baseline map before picking the primary model.
+
+---
+
+## Run 02 — Baseline Characterization: DeepSeek V4.1 Flash (`LuceDS41-128G` + DSpark)
+
+### Hypothesis & Expected Numbers (committed before run)
+- **Model:** `DeepSeek-V4.1-Flash-1214-LuceDS41-128G.gguf` (40 layers, 384 routed experts top-5/6 + shared expert, LuceQuant LUT-VQ, 128 GB resident with zero SSD expert streaming) + `DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf`.
+- **Profile:** `luceds41-128g` (`--target-device hip:0 --expert-device hip:1 --draft-device hip:0`, KL-calibrated static router bias on 14,032 cold experts, 75 protected massive experts, ~33 hot experts/layer on R9700).
+- **Expected baseline speeds:**
+  - **With DSpark speculative decoding:** ~45–75 tok/s greedy decode (README cites 41.5–75.0 tok/s: code ~65, math ~75).
+  - **Without speculative decoding (`--no-draft`, `T=1`):** ~20–32 tok/s (~30–50 ms/token).
+- **Expected GPU timeline breakdown:** Because only ~8.6% of routed experts fit on R9700 (`~33/384` per layer) while dense weights are compact (~8 GiB), expect **both single-token (`T=1`) AND speculative verify steps to be heavily Strix-Halo-bound**, with R9700 spending **>55–75% of decode waiting in idle gaps** on slow unified memory—making DeepSeek V4.1 Flash the strongest candidate if we need >1.5×–2× speedup on *both* single-token and speculative decode.

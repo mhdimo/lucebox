@@ -197,3 +197,19 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
 1. **5× PCIe transfer blowup + 96 extra GPU sync splits:** `main`'s `ggml_moe_combine_lanes` copies `[n_embd, 10 lanes, T]` (`17.48 MiB` on MTP, `5.83 MiB` on AR) over PCIe to Strix Halo just to combine hot + cold outputs, inflating splits `195 -> 291` and **slowing down `T=1` AR by `-22%` (`59.4 -> 46.0 tok/s`)!** Switching to local R9700 combine (`ggml_inkling2_moe_masked_sum`) eliminates all 96 extra splits and cuts PCIe traffic 5×.
 2. **`chunk-auto` starved hot experts:** Default `chunk=16384` reserved ~9 GiB on R9700 for prefill workspace, capping hot experts at only `83/512` (`11.63 GiB`) even when `LUCE_EXPERT_BUDGET_MB=18432` was requested.
 3. **Wall 1 + Non-`mmid` Strix overhead:** Even with `11.63 GiB` hot experts, Strix `mmid` only dropped `-32%` on MTP (`14.39 -> 9.73 ms`), AND Strix still burned **`16.4 ms` of non-`mmid` overhead** (`moe_prefetch_rows_kernel` + `k_wake_hold` + `combine_lanes`), while R9700 burned `4.5 ms` of `moe_prefetch_kernel`.
+
+---
+
+## Run 04 — Clean Two-Chip HMA Runtime (Lossless Non-Uniform Hot Experts + Local Combine + Prefetch Cleanup)
+
+### Hypothesis (committed BEFORE running)
+- **What changes over `main`:**
+  1. New `--hma-dir` runtime (`Qwen4ExpHmaState` + fused single-launch `GGML_MOE_FUSED_HMA_ROUTES` kernel).
+  2. **Non-uniform per-layer hot placement** (`5,854 / 24,576` experts, `min=90 / avg=122.0 / max=158`, `~17.1 GiB` on R9700, unlocked by capping auto-chunk at `4096` rows instead of `16384`). Maximizes Wall-1 batch-union reduction $1 - (1 - q_{l,e})^4$ across all 48 layers.
+  3. **Local R9700 hot-expert combine** (`ggml_inkling2_moe_masked_sum` on both chips, sending only `[n_embd, T]` from Strix Halo to R9700) — fixes `main`'s 5× PCIe transfer blowup (`17.48 -> ~3.6 MiB`) and eliminates all 96 extra GPU sync splits (`291 -> 195`).
+  4. **Disables wasteful `moe_prefetch_kernel` (4.5 ms on R9700) and Strix read-ahead / `k_wake_hold` (9.2 ms on Strix)** once hot experts run locally on R9700.
+  5. **Routing gate OFF (`theta_cold = 0`, `cap = 0`):** 100% mathematically lossless exact routing (`0.00%` accuracy drop, `KL ~ 0.000`).
+- **Expected results (Run 04 lossless):**
+  - **Single-token AR (`T=1`):** Should completely erase `main_hot18g`'s `-22%` regression (`46.0 tok/s`) and beat `main_default_ar` (`59.4 tok/s`) substantially — expect **~82–95 tok/s (~1.38×–1.60×)**, with Strix `mmid` cut **>60%** (`6.51 ms -> ~2.0–2.6 ms`).
+  - **MTP Speculative:** Expect **~115–140 tok/s (~1.35×–1.65× over `main`)**, with Strix `mmid` cut **~55–65%** (`14.39 ms -> ~5.0–6.5 ms`), while still leaving clear Wall-1 headroom (`~10.6` cold experts/layer at `T=4`) for **Run 05 (HMA routing)** + **Run 06 ($O(1)$-VRAM weight adaptation)** to push firmly into **1.6×–2.1×**!
+  - **Quality:** Bitwise / numerically identical to `main` (WikiText-2 test PPL `~28.47`, `KL < 1e-4`, `top1 ~ 100%`).

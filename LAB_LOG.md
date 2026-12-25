@@ -61,3 +61,22 @@ Hardware: `lucebox10` (Lucebox Zero 495)
   - **With MTP (adaptive verify):** ~60–75 tok/s greedy decode.
   - **Without MTP (`--verify-width 1`, `T=1`):** ~25–35 tok/s (~28–40 ms/token).
 - **Expected GPU timeline breakdown:** Unlike Mistral 5 Nano (where R9700 was 92–93% busy due to Asymmetric TP), Qwen 3.8 Flash-Next keeps all 71.7 GiB of routed experts on Strix Halo (no TP). Expect **Strix Halo (`hip:1`) to dominate wall-clock decode (~65–80% of step time)** and **R9700 (`hip:0`) to spend >50–65% of the step idle waiting on slow unified memory**—giving a genuine >2× Amdahl ceiling from heterogeneous model adaptation.
+
+### Actual Results (Run 01 — Qwen 3.8 Flash-Next `UD-Q4_K_XL` + MTP, `--max-ctx 65536`)
+
+| Config | Avg Decode (tok/s) | Prose / Code / Math | Step Latency (median) | TTFT (avg) | Peak VRAM (R9700 / Strix) |
+|---|---:|---|---:|---:|---|
+| `qwen38_mtp` (`qwen-next-r9700-strix`, adaptive MTP) | **70.80** | 65.7 / 73.4 / 73.3 | **25.6 ms (`T=2`), 32.7 ms (`T=3`), 40.6 ms (`T=4`)** + 0.9 ms/draft | 317.3 ms | 11.23 / 74.32 GiB |
+| `qwen38_ar` (`--verify-width 1`, `T=1`) | **58.62** | 58.4 / 58.7 / 58.7 | **17.0 ms** (`T=1`) | 329.8 ms | 7.34 / 74.23 GiB |
+
+### Hardware GPU Timeline Breakdown (`LUCE_SPLIT_TIMELINE`, median over 10 steady-state steps)
+
+| Config | GPU Span | R9700 Active (non-MoE) | R9700 Idle Gaps | Strix Halo Active (MoE `mmid`) | Strix Halo Idle | Transfers (sum / bytes) |
+|---|---:|---:|---:|---:|---:|---:|
+| `qwen38_mtp` (`T=3`) | 31.92 ms | **19.59 ms (61.4%)** | **12.33 ms (38.6%)** | **28.85 ms (90.4%)** (`17.32 ms` `mmid`) | 3.07 ms (9.6%) | 1.98 ms / 4.84 MiB |
+| `qwen38_ar` (`T=1`) | 18.55 ms | **16.76 ms (90.4%)** | **1.79 ms (9.7%)** | **16.09 ms (86.7%)** (`6.07 ms` `mmid`) | 2.46 ms (13.3%) | 1.48 ms / 1.14 MiB |
+
+### Key Engineering Finding (Qwen 3.8 Flash-Next)
+- **Wall 1 is glaring on speculative verification:** Verify step time explodes linearly with draft width (`17.0 ms` at `T=1` → `25.6 ms` at `T=2` → `32.7 ms` at `T=3` → `40.6 ms` at `T=4`), forcing the adaptive MTP controller down to `k=1..2` (only 1.21× over AR despite 64–70% acceptance and 0.9 ms drafting!). Cutting Strix Halo MoE work by >50% (plus using the ~20 GiB of unused R9700 VRAM!) can unlock **~1.7×–2.2× speculative decode speedup** (from 70.8 → ~120–155 tok/s).
+- **However, on single-token (`T=1`) decode:** R9700's own 48-layer non-MoE work (GDN/QSA + 4-stream HC + shared expert + router) already takes **16.76 ms** out of **18.55 ms** (90.4% active), while Strix Halo `MUL_MAT_ID` is only 6.07 ms—so single-token `T=1` Amdahl ceiling from cutting Strix Halo alone is only **~1.05×–1.10×** (unless R9700 compute is also reduced or we look at DeepSeek V4.1 Flash).
+- **Next:** Measure DeepSeek V4.1 Flash (`LuceDS41-128G`) to complete our 3-model baseline map before picking the primary model.

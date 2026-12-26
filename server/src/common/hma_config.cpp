@@ -37,6 +37,7 @@ bool HmaManifest::load_from_dir(const std::string & dir, HmaManifest & out, std:
     out.surrogate_redirect = j.value("surrogate_redirect", true);
     out.prefix_safe_cap    = j.value("prefix_safe_cap", true);
     out.max_auto_chunk     = j.value("max_auto_chunk", 4096);
+    out.renorm_beta        = j.value("renorm_beta", 0.0f);
     out.weights_overlay    = j.value("weights_overlay", "");
 
     if (out.n_layer <= 0 || out.n_expert <= 0 || out.n_expert_used <= 0) {

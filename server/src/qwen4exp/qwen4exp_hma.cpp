@@ -35,6 +35,7 @@ bool Qwen4ExpHmaState::init(ggml_backend_t target, Qwen4ExpWeights & w, const st
     disable_ahead    = manifest.disable_ahead;
     route_flags      = manifest.route_flags();
     max_auto_chunk   = manifest.max_auto_chunk;
+    renorm_beta      = manifest.renorm_beta;
 
     const int nl = w.n_layer;
     const int ne = w.n_expert;
@@ -181,9 +182,9 @@ bool Qwen4ExpHmaState::init(ggml_backend_t target, Qwen4ExpWeights & w, const st
     }
     std::fprintf(stderr,
                  "[qwen4exp-hma] loaded %s in %.2fs: %zu hot experts (min=%d avg=%.1f max=%d / %d, %.2f GiB on target), "
-                 "max_th_c=%.3f max_th_h=%.3f cold_skip=%d flags=%d prefetch=%s ahead=%s overlay_tensors=%d\n",
+                 "max_th_c=%.3f max_th_h=%.3f cold_skip=%d renorm=%.2f flags=%d prefetch=%s ahead=%s overlay_tensors=%d\n",
                  hma_dir.c_str(), el, total_hot_experts, min_h, (double) total_hot_experts / nl, max_h, ne,
-                 (double) hot_bytes / (1ull << 30), max_th, max_th_h, n_skip, route_flags,
+                 (double) hot_bytes / (1ull << 30), max_th, max_th_h, n_skip, renorm_beta, route_flags,
                  disable_prefetch ? "off" : "on", disable_ahead ? "off" : "on", applied);
     return true;
 }

@@ -40,7 +40,8 @@ struct HmaManifest {
     bool disable_ahead      = true;
     bool surrogate_redirect = true;
     bool prefix_safe_cap    = true;
-    int  max_auto_chunk     = 4096;       // caps auto prefill chunk so fast GPU keeps VRAM for hot experts
+    int  max_auto_chunk     = 4096;
+    float renorm_beta       = 0.0f;       // damped surviving-weight renorm [0..1] (0=off, 0% overhead)       // caps auto prefill chunk so fast GPU keeps VRAM for hot experts
     std::string weights_overlay;          // relative filename inside hma_dir (e.g. "hma_weights.bin")
     std::vector<HmaLayerManifest> layers;
 

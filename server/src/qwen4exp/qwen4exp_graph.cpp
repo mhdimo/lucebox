@@ -379,10 +379,12 @@ static void moe_router(ggml_context * c, ggml_tensor * cur, const Qwen4ExpLayer 
 static void moe_shared(ggml_context * c, ggml_tensor * cur, const Qwen4ExpLayer & L,
                        const LoraWeights * lora,
                        ggml_tensor ** shared, ggml_tensor ** shared_logit,
-                       ggml_tensor * pre_shared_logit = nullptr) {
+                       ggml_tensor * pre_shared_logit = nullptr,
+                       ggml_tensor ** out_sh_gu = nullptr) {
     ggml_tensor * sh_gate = mm(c, lora, L.ffn_gate_shexp, cur);
     ggml_tensor * sh_up   = mm(c, lora, L.ffn_up_shexp, cur);
     ggml_tensor * sh_gu   = ggml_swiglu_split(c, sh_gate, sh_up);
+    if (out_sh_gu) *out_sh_gu = sh_gu;
     *shared       = mm(c, lora, L.ffn_down_shexp, sh_gu);
     *shared_logit = pre_shared_logit ? pre_shared_logit : mm(c, lora, L.ffn_gate_inp_shexp, cur);
 }
@@ -411,8 +413,18 @@ static Qwen4ExpMoeRoute build_moe_route(ggml_context * c, ggml_tensor * cur,
     const int il = layer_index(L, w);
     ggml_tensor * shared_logit = nullptr;
     moe_router(c, cur, L, w, &r.sel, &r.wsel, gf != nullptr, gf, !w.gfx1151 ? &shared_logit : nullptr);
-    moe_shared(c, cur, L, w.lora.get(), &r.shared, &shared_logit, shared_logit);
-    r.shared = ggml_mul(c, r.shared, ggml_sigmoid(c, shared_logit));
+    ggml_tensor * sh_gu = nullptr;
+    moe_shared(c, cur, L, w.lora.get(), &r.shared, &shared_logit, shared_logit,
+               (w.route_capture && w.route_capture->capture_adapt) ? &sh_gu : nullptr);
+    ggml_tensor * sh_sig = ggml_sigmoid(c, shared_logit);
+    r.shared = ggml_mul(c, r.shared, sh_sig);
+    if (w.route_capture && w.route_capture->capture_adapt && sh_gu && il >= 0 && il < w.n_layer) {
+        if ((int) w.route_capture->sh_z_t.size() != w.n_layer)
+            w.route_capture->sh_z_t.assign((size_t) w.n_layer, nullptr);
+        ggml_tensor * z = ggml_cont(c, ggml_mul(c, sh_gu, sh_sig));
+        ggml_set_output(z);
+        w.route_capture->sh_z_t[(size_t) il] = z;
+    }
     // The expert kernels convert their activations to F16 anyway.
     r.xin = n_tokens > kSplitShortRows ? ggml_cast(c, cur, GGML_TYPE_F16) : cur;
     // Decode and verify steps with hot experts: a token's first hot picks (up to w.hot->lanes, in route order) run on
@@ -456,6 +468,15 @@ static ggml_tensor * build_moe_routed(ggml_context * c, const Qwen4ExpMoeRoute &
     ggml_tensor * cur3 = ggml_reshape_3d(c, xin, w.n_embd, 1, n_tokens);
     if (x3_out) *x3_out = cur3;
     ggml_tensor * down = moe_experts(c, L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps, cur3, r.sel, &expert_nodes);
+    if (w.route_capture && w.route_capture->capture_adapt) {
+        const int il = layer_index(L, w);
+        if (il >= 0 && il < w.n_layer) {
+            if ((int) w.route_capture->exp_down_t.size() != w.n_layer)
+                w.route_capture->exp_down_t.assign((size_t) w.n_layer, nullptr);
+            ggml_set_output(down);
+            w.route_capture->exp_down_t[(size_t) il] = down;
+        }
+    }
     ggml_tensor * routed = r.hot
         ? ggml_moe_combine_lanes(c, down, build_moe_lanes(c, r, w, layer_index(L, w)), r.wsel, r.sel)
         : ggml_ds4_moe_fused_combine_shared(c, down, r.wsel, nullptr);
@@ -667,6 +688,9 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
             ggml_tensor * routed = hot_down
                 ? ggml_inkling2_moe_masked_sum(c, hot_down, wsel, hot_sel, cold_sum, /*out_f16=*/0)
                 : cold_sum;
+            if (hot_down && w.hma->renorm_beta > 0.0f) {
+                std::memcpy(&routed->op_params[2], &w.hma->renorm_beta, sizeof(float));
+            }
             return ggml_add(c, routed, shared);
         }
     }
@@ -3487,6 +3511,9 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     if (w.route_capture) {
         for (ggml_tensor * t : w.route_capture->sel_t)  if (t) ggml_build_forward_expand(gf, t);
         for (ggml_tensor * t : w.route_capture->wsel_t) if (t) ggml_build_forward_expand(gf, t);
+        if (w.route_capture->capture_adapt) {
+            for (ggml_tensor * t : w.route_capture->sh_z_t) if (t) ggml_build_forward_expand(gf, t);
+        }
     }
     // The final HC residual of every row feeds the MTP draft head. Appended after the logits so the logits path keeps
     // its node order; a row-selected prefill builds the other rows' FFN half on the side.
@@ -3618,9 +3645,11 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     }
     // A split prompt chunk's temporaries grow with its position, and the target's pool keeps every block it frees:
     // a long prompt would leave each chunk's behind until the device runs out. Release them after the chunk.
-    if (w.route_capture && w.route_capture->on_layer) {
+    if (w.route_capture && (w.route_capture->on_layer || (w.route_capture->capture_adapt && w.route_capture->on_adapt_layer))) {
         std::vector<int32_t> sel_host;
         std::vector<float>   wsel_host;
+        std::vector<float>   sh_z_host;
+        std::vector<float>   down_host;
         for (int il = 0; il < w.n_layer; ++il) {
             if (il >= (int) w.route_capture->sel_t.size()) break;
             ggml_tensor * st = w.route_capture->sel_t[(size_t) il];
@@ -3646,10 +3675,30 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
                                             (size_t) t * wt->nb[1], (size_t) n_u * sizeof(float));
                 }
             }
-            w.route_capture->on_layer(il, sel_host.data(), wsel_host.data(), n_u, n_t);
+            if (w.route_capture->on_layer) {
+                w.route_capture->on_layer(il, sel_host.data(), wsel_host.data(), n_u, n_t);
+            }
+            if (w.route_capture->capture_adapt && w.route_capture->on_adapt_layer &&
+                il < (int) w.route_capture->sh_z_t.size() && il < (int) w.route_capture->exp_down_t.size()) {
+                ggml_tensor * zt = w.route_capture->sh_z_t[(size_t) il];
+                ggml_tensor * dt = w.route_capture->exp_down_t[(size_t) il];
+                if (zt && dt && zt->data && dt->data) {
+                    const int d_sh = (int) zt->ne[0];
+                    const int d_e  = (int) dt->ne[0];
+                    sh_z_host.resize((size_t) d_sh * (size_t) n_t);
+                    down_host.resize((size_t) d_e * (size_t) n_u * (size_t) n_t);
+                    ggml_backend_tensor_get(zt, sh_z_host.data(), 0, sh_z_host.size() * sizeof(float));
+                    ggml_backend_tensor_get(dt, down_host.data(), 0, down_host.size() * sizeof(float));
+                    w.route_capture->on_adapt_layer(il, sel_host.data(), wsel_host.data(),
+                                                    sh_z_host.data(), down_host.data(),
+                                                    n_u, d_sh, d_e, n_t);
+                }
+            }
         }
         w.route_capture->sel_t.clear();
         w.route_capture->wsel_t.clear();
+        w.route_capture->sh_z_t.clear();
+        w.route_capture->exp_down_t.clear();
     }
     if (split && T > kSplitShortRows) ggml_backend_cuda_trim_pool(backend);
     cache.ple_prev = inputs->ple_prev;

@@ -219,6 +219,14 @@ struct Qwen4ExpRouteCapture {
     std::vector<ggml_tensor *> sel_t;   // [n_layer] set during graph build
     std::vector<ggml_tensor *> wsel_t;  // [n_layer] set during graph build
     std::function<void(int il, const int32_t * sel, const float * wsel, int n_used, int n_tokens)> on_layer;
+
+    // Optional streaming O(1)-VRAM HMA weight-adaptation capture (0 overhead when capture_adapt == false)
+    bool capture_adapt = false;
+    std::vector<ggml_tensor *> sh_z_t;      // [n_layer] gated shared hidden [d_ff_sh, T] F32
+    std::vector<ggml_tensor *> exp_down_t;  // [n_layer] routed expert outputs [n_embd, n_used, T] F32
+    std::function<void(int il, const int32_t * sel, const float * wsel,
+                       const float * sh_z, const float * exp_down,
+                       int n_used, int d_ff_sh, int n_embd, int n_tokens)> on_adapt_layer;
 };
 
 struct Qwen4ExpWeights {

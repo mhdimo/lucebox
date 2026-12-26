@@ -2828,17 +2828,34 @@ template <bool OUT_F16, bool PEER_F16>
 static __global__ void inkling2_moe_masked_sum_kernel(
         const float   * __restrict__ down,     // [H, K, T]
         const float   * __restrict__ wsel,     // [K, T]
-        const int32_t * __restrict__ mask_sel, // [K, T]
+        const int32_t * __restrict__ mask_sel, // [K, T] (or slice 0 of [K, T, 2] routes when renorm_beta > 0)
         const void    * __restrict__ peer_sum, // nullptr or [H, T] (F16 or F32)
         void          * __restrict__ dst,      // [H, T] (F16 or F32)
-        int H, int K, int wsel_ld, int msel_ld) {
+        int H, int K, int wsel_ld, int msel_ld, int T_total, float renorm_beta) {
     const int t = blockIdx.y;
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     __shared__ float s_w[16];
     __shared__ int32_t s_m[16];
+    __shared__ float s_scale;
     if (threadIdx.x < K) {
         s_w[threadIdx.x] = wsel[(size_t) t * wsel_ld + threadIdx.x];
         s_m[threadIdx.x] = mask_sel[(size_t) t * msel_ld + threadIdx.x];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sc = 1.0f;
+        if (renorm_beta > 0.0f) {
+            const int32_t * cold_m = mask_sel + (size_t) T_total * msel_ld + (size_t) t * msel_ld;
+            float kept = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                if (s_m[k] >= 0 || cold_m[k] >= 0) kept += s_w[k];
+            }
+            if (kept > 0.0f && kept < 0.9999f) {
+                const float inv = 1.0f / fmaxf(kept, 0.25f);
+                sc = fminf(1.5f, 1.0f + renorm_beta * (inv - 1.0f));
+            }
+        }
+        s_scale = sc;
     }
     __syncthreads();
     if (e >= H) return;
@@ -2859,6 +2876,7 @@ static __global__ void inkling2_moe_masked_sum_kernel(
             acc += reinterpret_cast<const float *>(peer_sum)[pidx];
         }
     }
+    acc *= s_scale;
     const size_t oidx = (size_t) t * H + e;
     if constexpr (OUT_F16) {
         reinterpret_cast<half *>(dst)[oidx] = __float2half(acc);
@@ -5789,6 +5807,7 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const ggml_tensor * mask_sel = dst->src[2];
             const ggml_tensor * peer_sum = dst->src[3];
             const int out_f16 = ggml_get_op_params_i32(dst, 1);
+            const float renorm_beta = ggml_get_op_params_f32(dst, 2);
             const int H = (int) down->ne[0];
             const int K = (int) down->ne[1];
             const int T = (int) down->ne[2];
@@ -5799,15 +5818,15 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             if (out_f16) {
                 inkling2_moe_masked_sum_kernel<true, false><<<grid, 256, 0, stream>>>(
                     (const float *) down->data, (const float *) wsel->data, (const int32_t *) mask_sel->data,
-                    peer_sum ? peer_sum->data : nullptr, dst->data, H, K, wsel_ld, msel_ld);
+                    peer_sum ? peer_sum->data : nullptr, dst->data, H, K, wsel_ld, msel_ld, T, renorm_beta);
             } else if (peer_f16) {
                 inkling2_moe_masked_sum_kernel<false, true><<<grid, 256, 0, stream>>>(
                     (const float *) down->data, (const float *) wsel->data, (const int32_t *) mask_sel->data,
-                    peer_sum->data, dst->data, H, K, wsel_ld, msel_ld);
+                    peer_sum->data, dst->data, H, K, wsel_ld, msel_ld, T, renorm_beta);
             } else {
                 inkling2_moe_masked_sum_kernel<false, false><<<grid, 256, 0, stream>>>(
                     (const float *) down->data, (const float *) wsel->data, (const int32_t *) mask_sel->data,
-                    peer_sum ? peer_sum->data : nullptr, dst->data, H, K, wsel_ld, msel_ld);
+                    peer_sum ? peer_sum->data : nullptr, dst->data, H, K, wsel_ld, msel_ld, T, renorm_beta);
             }
             break;
         }

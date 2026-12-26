@@ -166,7 +166,9 @@ def main():
         if args.theta_scale_by_entropy and th > 0.0:
             # Conservative on early lexical layers L00..L02 (0.75x) and gentle boost on peaked layers (up to 1.15x)
             if il <= 2:
-                th = round(th * 0.75, 4)
+                th = round(th * 0.50, 4)
+            elif il <= 5:
+                th = round(th * 0.70, 4)
             else:
                 # Scale smoothly with hot coverage (peaked layers tolerate slightly higher theta)
                 scale = 0.85 + 0.35 * max(0.0, min(1.0, (cov - 0.55) / 0.35))

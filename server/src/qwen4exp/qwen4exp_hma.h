@@ -42,6 +42,7 @@ public:
     bool disable_ahead    = true;
     int  route_flags      = 3;  // bit 0: surrogate redirect, bit 1: prefix-safe t=0 cap
     int  max_auto_chunk   = 4096;
+    float renorm_beta     = 0.0f;
     size_t total_hot_experts = 0;
     size_t hot_bytes         = 0;
 

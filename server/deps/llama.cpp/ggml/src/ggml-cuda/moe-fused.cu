@@ -1031,8 +1031,12 @@ static __global__ void moe_hma_routes_kernel(
             const int32_t e = sh_cold[idx];
             if (e < 0) continue;
             const int t = idx / n_used;
-            // Prefix-safe bonus guarantees t=0 surviving cold picks are never evicted vs T=1
-            const float contrib = sh_w[idx] + ((prefix_safe && t == 0) ? 10.0f : 0.0f);
+            const int k = idx % n_used;
+            // Rank-fair protection: never let t=0 weak tail picks evict another verify token`s
+            // top-1 / top-2 specialist! Protect k==0 (+10.0) and k==1 (+2.0) across all tokens,
+            // with a gentle prefix tie-breaker (+0.05) for t==0.
+            const float rank_bonus = (k == 0) ? 10.0f : ((k == 1) ? 2.0f : 0.0f);
+            const float contrib = sh_w[idx] + rank_bonus + ((prefix_safe && t == 0) ? 0.05f : 0.0f);
             int found = -1;
             for (int u = 0; u < nu; ++u) {
                 if (uid[u] == e) { found = u; break; }

@@ -1,6 +1,7 @@
 // NemochonkBackend implementation: serial prefill/decode with two-device
 // scheduler (dense weights on target, routed experts on expert device).
 #include "nemochonk_backend.h"
+#include "nemochonk_hma.h"
 #include "nemochonk_batch_engine.h"
 
 #include "common/peer_access.h"
@@ -126,7 +127,8 @@ bool NemochonkBackend::init() {
     }
 
     const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
-    if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_)) {
+    const bool use_hma = !cfg_.hma_dir.empty() && expert_backend_ != nullptr;
+    if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_, false, use_hma)) {
         std::fprintf(stderr, "[nemochonk] model load failed: %s\n", luce_last_error());
         return false;
     }
@@ -150,6 +152,20 @@ bool NemochonkBackend::init() {
     if (!create_nemochonk_cache(backend_, w_, max_ctx, cache_)) {
         std::fprintf(stderr, "[nemochonk] cache allocation failed (max_ctx=%d)\n", max_ctx);
         return false;
+    }
+    if (use_hma) {
+        size_t free_b = 0, total_b = 0;
+        if (ggml_backend_dev_t dev = ggml_backend_get_device(backend_)) {
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+        }
+        const uint64_t headroom = (uint64_t) 2048 << 20;
+        const uint64_t max_b = (free_b > headroom) ? (free_b - headroom) : 0;
+        auto hma = std::make_shared<NemochonkHmaState>();
+        if (!hma->init(backend_, w_, cfg_.hma_dir, max_b)) {
+            std::fprintf(stderr, "[nemochonk] HMA init failed for %s\n", cfg_.hma_dir.c_str());
+            return false;
+        }
+        w_.hma = std::move(hma);
     }
     chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 1024;
     if (const char * v = std::getenv("NEMOCHONK_PREFILL_CHUNK")) {

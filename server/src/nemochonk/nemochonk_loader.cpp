@@ -337,7 +337,8 @@ bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t expert_backend,
                           int max_ctx,
                           NemoChonkWeights & out,
-                          bool caches_already_allocated) {
+                          bool caches_already_allocated,
+                          bool force_ep_no_hot) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     free_nemochonk_weights(out);
     out.backend = backend;
@@ -1036,7 +1037,7 @@ bool load_nemochonk_model(const std::string & path,
         if (out.layers[il].ffn_kind == NemoChonkFfnKind::Moe) moe_layers.push_back(il);
     }
     if (out.mtp.present) moe_layers.push_back(out.n_layer);
-    out.expert_mode = parse_nemochonk_expert_mode(expert_backend != nullptr);
+    out.expert_mode = (force_ep_no_hot && expert_backend != nullptr) ? NemoChonkExpertMode::DynamicHotEP : parse_nemochonk_expert_mode(expert_backend != nullptr);
 
     std::vector<bool> layer_on_target((size_t) n_blocks_total, false);
     std::vector<int> tp_ff_target((size_t) n_blocks_total, 0);
@@ -2038,7 +2039,7 @@ bool load_nemochonk_model(const std::string & path,
         }
         // Dynamic Hot-Expert EP: allocate hot slots on target within target_budget
         // and pre-seed slots [0..slots) directly from mmap so token #1 starts warm.
-        if (out.expert_mode == NemoChonkExpertMode::DynamicHotEP && target_budget > 0) {
+        if (!force_ep_no_hot && out.expert_mode == NemoChonkExpertMode::DynamicHotEP && target_budget > 0) {
             auto hot = std::make_shared<NemochonkHotSet>();
             const uint64_t hot_budget = (uint64_t) std::max<long long>(0, target_budget - ((long long) 64 << 20));
             if (hot->init(backend, out, hot_budget)) {

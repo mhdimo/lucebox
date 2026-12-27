@@ -338,6 +338,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.max_request_images = model.max_request_images;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
+        cfg.hma_dir = execution.hma_dir;
         cfg.chunk = execution.chunk;
         cfg.stream_fd = execution.stream_fd;
 

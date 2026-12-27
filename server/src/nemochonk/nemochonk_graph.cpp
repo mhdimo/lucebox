@@ -2,6 +2,7 @@
 // attention with lightning indexer, dense + MoE FFN, two-device placement.
 #include "nemochonk_graph.h"
 #include "nemochonk_hot.h"
+#include "nemochonk_hma.h"
 
 #include "internal.h"
 #include "common/cuda_graph_overrides.h"
@@ -239,6 +240,7 @@ struct Builder {
 
     struct MoeLaunch {
         bool is_tp = false;
+        bool is_hma = false;
         bool is_target_only = false;
         ggml_tensor * latent = nullptr;
         ggml_tensor * selected = nullptr;
@@ -247,6 +249,9 @@ struct Builder {
         ggml_tensor * latent_up_e = nullptr;
         ggml_tensor * up_t_w = nullptr;
         ggml_tensor * down_t_w = nullptr;
+        ggml_tensor * hma_hot_down = nullptr;
+        ggml_tensor * hma_hot_sel = nullptr;
+        ggml_tensor * hma_weights2d = nullptr;
     };
 
     bool layer_uses_expert_device(const NemoChonkLayer & L, int il) const {
@@ -254,6 +259,7 @@ struct Builder {
         if (T > 1 &&
             L.ffn_up_exps_prefill_expert != nullptr && L.ffn_down_exps_prefill_expert != nullptr) return true;
         if (L.ffn_up_exps_expert != nullptr && L.ffn_down_exps_expert != nullptr) return true;
+        if (il >= 0 && il < w.n_layer && w.hma && w.hma->lut_surr[(size_t) il]) return true;
         if (il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il]) return true;
         return !L.expert_on_target;
     }
@@ -269,7 +275,8 @@ struct Builder {
         const bool router_exp = L.router_on_expert && !L.expert_on_target &&
                                 !use_prefill_tp &&
                                 L.ffn_up_exps_expert == nullptr &&
-                                !(il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il]);
+                                !(il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il]) &&
+                                !(il >= 0 && il < w.n_layer && w.hma && w.hma->lut_surr[(size_t) il]);
         if (router_exp && gf) {
             // Ensure `routed` (hc_moe_read on target) finishes before expert split starts.
             ggml_build_forward_expand(gf, routed);
@@ -351,6 +358,62 @@ struct Builder {
         const bool has_tp = use_prefill_tp ||
                             (L.ffn_up_exps_target != nullptr && L.ffn_down_exps_target != nullptr &&
                              L.ffn_up_exps_expert != nullptr && L.ffn_down_exps_expert != nullptr);
+        if (w.route_capture && il >= 0 && il < w.n_layer) {
+            if ((int) w.route_capture->sel_t.size() != w.n_layer) {
+                w.route_capture->sel_t.assign((size_t) w.n_layer, nullptr);
+                w.route_capture->wsel_t.assign((size_t) w.n_layer, nullptr);
+            }
+            ggml_tensor * sc = ggml_cont(c, selected);
+            ggml_tensor * wc = ggml_cont(c, ggml_reshape_2d(c, weights, n_used, T));
+            ggml_set_output(sc);
+            ggml_set_output(wc);
+            w.route_capture->sel_t[(size_t) il] = sc;
+            w.route_capture->wsel_t[(size_t) il] = wc;
+        }
+
+        const bool has_hma = !use_prefill_tp && (il >= 0 && il < w.n_layer && w.hma && w.hma->lut_surr[(size_t) il] != nullptr);
+        if (has_hma && T <= NEMOCHONK_MTP_MAX_VERIFY) {
+            const float w_scale = (w.expert_weights_scale != 0.0f) ? w.expert_weights_scale : 1.0f;
+            ggml_tensor * weights2d = ggml_reshape_2d(c, weights, n_used, T);
+            ggml_tensor * routes = ggml_moe_hma_routes(
+                c, selected, weights2d, w.hma->lut_surr[(size_t) il],
+                w.hma->theta_cold[(size_t) il] * w_scale,
+                w.hma->cap_base[(size_t) il],
+                w.hma->cap_per_tok[(size_t) il],
+                w.hma->route_flags,
+                w.hma->theta_hot[(size_t) il] * w_scale);
+            ggml_tensor * hot_sel  = ggml_view_2d(c, routes, n_used, T, routes->nb[1], 0);
+            ggml_tensor * cold_sel = ggml_view_2d(c, routes, n_used, T, routes->nb[1], routes->nb[2]);
+            const bool skip_cold = (w.hma->cap_base[(size_t) il] < 0) && (w.hma->up[(size_t) il] != nullptr);
+            if (gf) {
+                ggml_build_forward_expand(gf, weights2d);
+                ggml_build_forward_expand(gf, routes);
+                ggml_build_forward_expand(gf, latent);
+            }
+            if (!skip_cold) {
+                ggml_tensor * latent3_e = ggml_reshape_3d(c, latent, dim, 1, T);
+                ggml_tensor * up_e = ggml_mul_mat_id(c, L.ffn_up_exps, latent3_e, cold_sel);
+                expert_nodes.push_back(up_e);
+                ggml_tensor * act_e = relu_clamp_sqr(up_e, /*mark_expert=*/true);
+                ggml_tensor * down_e = ggml_mul_mat_id(c, L.ffn_down_exps, act_e, cold_sel);
+                expert_nodes.push_back(down_e);
+                ml.sum_e = ggml_inkling2_moe_masked_sum(c, down_e, weights2d, cold_sel, nullptr, /*out_f16=*/0);
+                expert_nodes.push_back(ml.sum_e);
+                if (gf) ggml_build_forward_expand(gf, ml.sum_e);
+            }
+            if (w.hma->up[(size_t) il]) {
+                ggml_tensor * latent3_t = ggml_reshape_3d(c, latent, dim, 1, T);
+                ggml_tensor * up_h = ggml_mul_mat_id(c, w.hma->up[(size_t) il], latent3_t, hot_sel);
+                ggml_tensor * act_h = relu_clamp_sqr(up_h, /*mark_expert=*/false);
+                ml.hma_hot_down = ggml_mul_mat_id(c, w.hma->down[(size_t) il], act_h, hot_sel);
+                ml.hma_hot_sel = hot_sel;
+                ml.hma_weights2d = weights2d;
+                if (gf) ggml_build_forward_expand(gf, ml.hma_hot_down);
+            }
+            ml.is_hma = true;
+            return ml;
+        }
+
         const bool has_ep = !use_prefill_tp && (il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il] != nullptr);
 
         if (has_tp) {
@@ -453,6 +516,12 @@ struct Builder {
             ggml_tensor * act = relu_clamp_sqr(up, /*mark_expert=*/true);
             ggml_tensor * down = ggml_mul_mat_id(c, L.ffn_down_exps, act, selected);
             expert_nodes.push_back(down);
+            if (w.route_capture && w.route_capture->capture_adapt && il >= 0 && il < w.n_layer) {
+                if ((int) w.route_capture->exp_down_t.size() != w.n_layer)
+                    w.route_capture->exp_down_t.assign((size_t) w.n_layer, nullptr);
+                ggml_set_output(down);
+                w.route_capture->exp_down_t[(size_t) il] = down;
+            }
             mmid_adaptive_k_attach(selected, weights2d_e, T, il, nullptr);
             ml.sum_e = ggml_ds4_moe_fused_combine_shared(c, down, weights2d_e, nullptr);
             expert_nodes.push_back(ml.sum_e);
@@ -493,7 +562,18 @@ struct Builder {
         }
 
         ggml_tensor * moe_out = nullptr;
-        if (ml.is_tp) {
+        if (ml.is_hma) {
+            if (gf) {
+                ggml_build_forward_expand(gf, shared);
+                if (ml.hma_hot_down) ggml_build_forward_expand(gf, ml.hma_hot_down);
+                if (ml.sum_e && w.hma && !w.hma->disable_prefetch && nemochonk_prefetch_next_enabled() && T <= NEMOCHONK_MTP_MAX_VERIFY) {
+                    prefetch_next_layer_weights(c, gf, shared, il, w);
+                }
+            }
+            moe_out = ml.hma_hot_down
+                ? ggml_inkling2_moe_masked_sum(c, ml.hma_hot_down, ml.hma_weights2d, ml.hma_hot_sel, ml.sum_e, /*out_f16=*/0)
+                : ml.sum_e;
+        } else if (ml.is_tp) {
             ggml_tensor * latent3_t = ggml_reshape_3d(c, ml.latent, dim, 1, T);
             ggml_tensor * weights2d_t = ggml_reshape_2d(c, ml.weights, n_used, T);
             ggml_tensor * up_t = ggml_mul_mat_id(c, ml.up_t_w, latent3_t, ml.selected);
@@ -1286,6 +1366,10 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
                 ggml_build_forward_expand(gf, logits);
             }
         }
+        if (w.route_capture) {
+            for (ggml_tensor * t : w.route_capture->sel_t)  if (t) ggml_build_forward_expand(gf, t);
+            for (ggml_tensor * t : w.route_capture->wsel_t) if (t) ggml_build_forward_expand(gf, t);
+        }
         if (se && expert_nodes.empty()) {
             if (gdn_debug) std::fprintf(stderr,"[direct-debug] caching gf=%p kind=%d T=%d kv=%d\n",(void*)gf,verify?3:0,n_tokens,kv_pad);
             direct = true;
@@ -1561,6 +1645,40 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         }
     }
     const auto t_profile_compute = std::chrono::steady_clock::now();
+    if (w.route_capture && (w.route_capture->on_layer || (w.route_capture->capture_adapt && w.route_capture->on_adapt_layer))) {
+        std::vector<int32_t> sel_host;
+        std::vector<float>   wsel_host;
+        std::vector<float>   down_host;
+        for (int il = 0; il < w.n_layer; ++il) {
+            if (il >= (int) w.route_capture->sel_t.size()) break;
+            ggml_tensor * st = w.route_capture->sel_t[(size_t) il];
+            ggml_tensor * wt = w.route_capture->wsel_t[(size_t) il];
+            if (!st || !wt || !st->data || !wt->data) continue;
+            const int n_u = (int) st->ne[0];
+            const int n_t = (int) st->ne[1];
+            sel_host.resize((size_t) n_u * (size_t) n_t);
+            wsel_host.resize((size_t) n_u * (size_t) n_t);
+            ggml_backend_tensor_get(st, sel_host.data(), 0, sel_host.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(wt, wsel_host.data(), 0, wsel_host.size() * sizeof(float));
+            if (w.route_capture->on_layer) {
+                w.route_capture->on_layer(il, sel_host.data(), wsel_host.data(), n_u, n_t);
+            }
+            if (w.route_capture->capture_adapt && w.route_capture->on_adapt_layer &&
+                il < (int) w.route_capture->exp_down_t.size()) {
+                ggml_tensor * dt = w.route_capture->exp_down_t[(size_t) il];
+                if (dt && dt->data) {
+                    const int d_lat = (int) dt->ne[0];
+                    down_host.resize((size_t) d_lat * (size_t) n_u * (size_t) n_t);
+                    ggml_backend_tensor_get(dt, down_host.data(), 0, down_host.size() * sizeof(float));
+                    w.route_capture->on_adapt_layer(il, sel_host.data(), wsel_host.data(),
+                                                    down_host.data(), n_u, d_lat, n_t);
+                }
+            }
+        }
+        w.route_capture->sel_t.clear();
+        w.route_capture->wsel_t.clear();
+        w.route_capture->exp_down_t.clear();
+    }
 
     if (gdn_debug) {
         std::fprintf(stderr, "[get-debug] logits contig=%d shape=%lldx%lld x contig=%d shape=%lldx%lld want_hidden=%d\n", (int) ggml_is_contiguous(logits), (long long)logits->ne[0], (long long)logits->ne[1], (int) ggml_is_contiguous(x), (long long)x->ne[0], (long long)x->ne[1], (int) want_hidden);

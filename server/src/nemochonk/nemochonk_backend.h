@@ -31,6 +31,7 @@ struct NemochonkBackendConfig {
     DevicePlacement device;
     std::optional<DevicePlacement> expert_device;  // routed expert stacks
     std::string     mmproj_path;                   // vision projector; empty = text only
+    std::string     hma_dir;                       // optional --hma-dir path
     int             mmproj_gpu = -1;               // optional GPU for the projector (-1 = target)
     size_t          max_request_images = MAX_REQUEST_IMAGES;
     int             chunk     = 512;

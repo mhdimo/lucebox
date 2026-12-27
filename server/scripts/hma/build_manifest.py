@@ -59,15 +59,19 @@ def allocate_nonuniform(counts, n_used, total_slots, verify_width=4, min_per_lay
         sorted_exps.append(order)
         q_probs.append([min(1.0, counts[il][e] / max(1.0, n_tok)) for e in order])
 
-    # Initialize minimum slots per layer
-    min_k = min(min_per_layer, total_slots // n_layer, max_per_layer)
-    alloc = [min_k] * n_layer
+    # Initialize minimum slots only on active MoE layers (sum(counts) > 0; handles hybrid dense+MoE!)
+    active = [sum(counts[il]) > 0 for il in range(n_layer)]
+    n_active = max(1, sum(active))
+    min_k = min(min_per_layer, total_slots // n_active, max_per_layer)
+    alloc = [min_k if active[il] else 0 for il in range(n_layer)]
     rem = total_slots - sum(alloc)
 
     # Max-heap (negated gain) over next promotable expert in each layer
     # Gain = 1 - (1 - q)^B (exact Wall-1 expected distinct cold-expert reduction at width B!)
     heap = []
     for il in range(n_layer):
+        if not active[il]:
+            continue
         k = alloc[il]
         if k < max_per_layer and k < n_expert:
             q = q_probs[il][k]
@@ -124,9 +128,10 @@ def main():
     total_slots = min(n_layer * n_expert, max(n_layer, int(budget_bytes // args.bytes_per_expert)))
 
     if args.uniform:
-        per = total_slots // n_layer
-        alloc = [per] * n_layer
-        hot_lists = [sorted(range(n_expert), key=lambda e: (-counts[il][e], e))[:per] for il in range(n_layer)]
+        active = [sum(counts[il]) > 0 for il in range(n_layer)]
+        per = total_slots // max(1, sum(active))
+        alloc = [per if active[il] else 0 for il in range(n_layer)]
+        hot_lists = [sorted(range(n_expert), key=lambda e: (-counts[il][e], e))[:alloc[il]] for il in range(n_layer)]
     else:
         alloc, hot_lists, _ = allocate_nonuniform(
             counts, n_used, total_slots,
@@ -213,13 +218,15 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
 
-    avg_cov = 100.0 * tot_cov_picks / n_layer
+    n_moe = max(1, sum(1 for il in range(n_layer) if sum(counts[il]) > 0))
+    moe_allocs = [alloc[il] for il in range(n_layer) if sum(counts[il]) > 0] or [0]
+    avg_cov = 100.0 * tot_cov_picks / n_moe
     print(f"Wrote {out_path}")
-    print(f"  Total hot experts: {sum(alloc)} / {n_layer * n_expert} "
-          f"(min={min(alloc)}, avg={sum(alloc)/n_layer:.1f}, max={max(alloc)}, est={sum(alloc)*args.bytes_per_expert/(1024**3):.2f} GiB)")
+    print(f"  Total hot experts: {sum(alloc)} / {n_moe * n_expert} across {n_moe} MoE layers "
+          f"(min={min(moe_allocs)}, avg={sum(alloc)/n_moe:.1f}, max={max(moe_allocs)}, est={sum(alloc)*args.bytes_per_expert/(1024**3):.2f} GiB)")
     print(f"  Mean Prose hot-pick coverage: {avg_cov:.2f}% (before routing gate!)")
-    print(f"  Expected cold union (T=1): {tot_u1_base/n_layer:.2f} -> {tot_u1_hot/n_layer:.2f} (-{100*(1-tot_u1_hot/tot_u1_base):.1f}%)")
-    print(f"  Expected cold union (T={args.verify_width}): {tot_u4_base/n_layer:.2f} -> {tot_u4_hot/n_layer:.2f} (-{100*(1-tot_u4_hot/tot_u4_base):.1f}%)")
+    print(f"  Expected cold union (T=1): {tot_u1_base/n_moe:.2f} -> {tot_u1_hot/n_moe:.2f} (-{100*(1-tot_u1_hot/max(1e-9,tot_u1_base)):.1f}%)")
+    print(f"  Expected cold union (T={args.verify_width}): {tot_u4_base/n_moe:.2f} -> {tot_u4_hot/n_moe:.2f} (-{100*(1-tot_u4_hot/max(1e-9,tot_u4_base)):.1f}%)")
 
 
 if __name__ == "__main__":

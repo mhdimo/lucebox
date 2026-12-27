@@ -19,6 +19,7 @@
 #include "internal.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +33,19 @@ typedef struct ggml_backend_buffer * ggml_backend_buffer_t;
 namespace luce::common {
 
 class NemochonkHotSet;
+class NemochonkHmaState;
+
+// Opt-in zero-overhead callback for offline HMA profiling & O(1)-VRAM weight adaptation.
+struct NemochonkRouteCapture {
+    std::vector<ggml_tensor *> sel_t;
+    std::vector<ggml_tensor *> wsel_t;
+    std::function<void(int il, const int32_t * sel, const float * wsel, int n_used, int n_tokens)> on_layer;
+
+    bool capture_adapt = false;
+    std::vector<ggml_tensor *> exp_down_t;  // [moe_latent_size, n_used, T] F32
+    std::function<void(int il, const int32_t * sel, const float * wsel, const float * exp_down,
+                       int n_used, int latent_dim, int n_tokens)> on_adapt_layer;
+};
 
 enum class NemoChonkExpertMode {
     LayerSplit,
@@ -239,6 +253,8 @@ struct NemoChonkWeights {
     ggml_context * fused_ctx = nullptr;
     ggml_context * tp_ctx = nullptr;
     std::shared_ptr<NemochonkHotSet> hot;
+    std::shared_ptr<NemochonkHmaState> hma;
+    mutable NemochonkRouteCapture * route_capture = nullptr;
 
     NemoChonkMtpWeights mtp;
 };

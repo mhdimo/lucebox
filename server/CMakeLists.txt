@@ -601,6 +601,7 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_hma.cpp
     src/nemochonk/nemochonk_loader.cpp
     src/nemochonk/nemochonk_hot.cpp
+    src/nemochonk/nemochonk_hma.cpp
     src/nemochonk/nemochonk_cache.cpp
     src/nemochonk/nemochonk_graph.cpp
     src/nemochonk/nemochonk_vision.cpp
@@ -2265,6 +2266,11 @@ if(LUCE_TESTS)
         add_executable(hma_qwen4exp_adapt tools/hma_qwen4exp_adapt.cpp)
         target_include_directories(hma_qwen4exp_adapt PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
         target_link_libraries(hma_qwen4exp_adapt PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/hma_nemochonk_tool.cpp")
+        add_executable(hma_nemochonk_tool tools/hma_nemochonk_tool.cpp)
+        target_include_directories(hma_nemochonk_tool PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+        target_link_libraries(hma_nemochonk_tool PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_inkling2_ops.cpp")
         add_executable(test_inkling2_ops test/unit/test_inkling2_ops.cpp)

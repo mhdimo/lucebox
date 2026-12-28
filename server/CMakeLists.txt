@@ -1061,7 +1061,8 @@ if(LUCE_TESTS)
         test_deepseek4_roctx
         test_qwen35_roctx
         test_qwen35_image
-        test_nemochonk_image)
+        test_nemochonk_image
+        test_hma_config)
     set(_luce_cpu_cppunit_targets
         test_feature_gate
         test_cluster_unit
@@ -2569,6 +2570,12 @@ if(LUCE_TESTS)
         src/common/vision/mmproj_file.cpp src/common/vision/image_resize.cpp)
     target_include_directories(test_nemochonk_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_nemochonk_image PRIVATE ggml ggml-base)
+    add_executable(test_hma_config test/unit/test_hma_config.cpp
+        src/common/hma_config.cpp)
+    target_include_directories(test_hma_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_hma_config PRIVATE ggml ggml-base nlohmann_json::nlohmann_json)
+    add_test(NAME test_hma_config COMMAND test_hma_config)
+    set_tests_properties(test_hma_config PROPERTIES LABELS "cpu")
     add_executable(test_muse_glimmer_image test/unit/test_muse_glimmer_image.cpp
         src/muse_glimmer/muse_glimmer_image_prompt.cpp src/muse_glimmer/muse_glimmer_vision.cpp
         src/common/vision/image_resize.cpp src/common/vision/mmproj_file.cpp)

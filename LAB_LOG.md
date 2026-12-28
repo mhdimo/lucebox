@@ -342,3 +342,29 @@ Built `server/tools/hma_qwen4exp_adapt.cpp` + opt-in zero-overhead capture hook 
    - `hma_adapt.py` should complete end-to-end in `< 5 min` with $O(1)$ extra VRAM, automatically scaling non-uniform hot experts down (`~3,425` / `~2,740` hot experts) and slightly relaxing `cap_base` (`2+1*T`) to protect OOD accuracy while still cutting slow-memory `Strix mmid` by **>50%** on both AR and MTP and delivering **~1.25x-1.45x** MTP speedup over `main` with `KL <= 0.22` and Coding/Math accuracy close to `main`.
 2. **Second split MoE from `main` — Mistral 5 Nano (`nemochonk`, `40` layers / `28` MoE layers, `512` experts top-10, MXFP4) at tight `12 GiB` (`12288 MiB`) fast-GPU budget (EP split mode):**
    - `hma_adapt.py` should auto-detect `arch=nemochonk`, `28` MoE layers, `~3.35 MB/expert` (`~45.8 GiB` routed total), profile & adapt `ffn_latent_up` in `< 5 min` with $O(1)$ extra VRAM, cut Strix Halo `mmid` by **>50%** vs `main` EP split (`NEMOCHONK_EXPERT_MODE=ep`), slash PCIe traffic (eliminating `combine_lanes` 10-lane transfer!), boost MTP & AR speed substantially over `main` EP split, and preserve held-out Prose PPL and Coding/Math accuracy.
+
+### Task 3 Actual Results (Blind Untouched CLI Runs — Strictly Prose-Only Calibration)
+
+#### Stress Test A — Tighter Fast-GPU Budgets on Qwen 3.8 Flash-Next (`10 GiB` and `8 GiB`, vs `16.8 GiB` Primary)
+Ran `server/scripts/hma/hma_adapt.py` completely untouched on `--fast-budget-mb 10240` (only `14.0%` of `71.73 GiB` routed experts on R9700) and `--fast-budget-mb 8192` (`11.2%` on R9700):
+
+| Config (Fast-GPU Expert Budget) | End-to-End CLI Time | Hot Experts (min/avg/max) | Auto Guardrail (`B=4 1024`) | Short Avg MTP | 4K / 16K MTP | AR (`T=1`) | Strix `mmid` (MTP / AR) | R9700 Idle (MTP) | HumanEval (32) Acc / Med tok/s | GSM8K (32) Acc / Med tok/s |
+|---|---:|---|---|---:|---|---:|---|---:|---|---|
+| **`main_default` (`0 GiB` hot)** | — | `0` | `PPL 1.8543` (`KL 0.000`) | `79.3 tok/s` | `60.0 / 55.2` | `59.4 tok/s` | `14.39 / 6.51 ms` | `33.0%` | `89.1% (64)` / `114.3` | `89.1% (64)` / `94.3` |
+| **HMA `10 GiB` (blind CLI)** | **`214.1s (3.6m)`** | `3,426` (`57/71.4/99`) | **`PASS` `PPL 2.0026`, `top1 88.3%`, `KL 0.191`** | **`109.9 tok/s (1.39x)`** | **`83.6 / 64.1`** | **`59.2 tok/s`** | **`5.53 (-62%) / 3.44 (-47%) ms`** (`Strix act -75% / -75%`) | **`12.0%`** | **`87.5% (28/32)` / `165.8 (1.45x)`** | `78.1% (25/32)*` / **`123.7 (1.31x)`** |
+| **HMA `8 GiB` (blind CLI)** | **`183.9s (3.1m)`** | `2,741` (`46/57.1/75`) | **`PASS` `PPL 1.9981`, `top1 88.3%`, `KL 0.218`** | **`106.0 tok/s (1.34x)`** | **`69.0 / 75.0`** | **`59.2 tok/s`** | **`7.65 (-47%) / 3.61 (-45%) ms`** (`Strix act -67% / -74%`) | **`14.5%`** | — | — |
+
+*(\*On `10 GiB`, 3/4 HumanEval fails were 512-token markdown fence cutoffs — only 1/32 real logic miss — and 6/7 GSM8K fails hit `max_tokens=512`. Cold TTFT unchanged: `2.11s / 7.77s` at 10G, `2.14s / 7.81s` at 8G vs `2.10s / 7.57s` on `main`.)*
+
+#### Stress Test B — Second Split MoE Model: Mistral 5 Nano 95B-A7B (`nemochonk`, `40` layers / `28` MoE layers, `512` experts top-10, MXFP4) at Tight `12 GiB` Budget
+Ran the exact same untouched `hma_adapt.py --fast-budget-mb 12288` on `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`44.63 GiB` routed experts across `28` MoE layers; `4` dense + `8` no-FFN layers automatically assigned `0` hot slots):
+- **Adaptation:** Completed end-to-end in **`127.2s (2.1 min)`** (`65.2s` streaming $O(1)$-VRAM `768x768` latent-space ridge solver folded into `Q8_0` `blk.<il>.ffn_latent_up.weight`, `28/28` MoE layers updated, **`mean_R2 = 0.072`** — nearly `3x` higher variance explained than Qwen 3.8 because the `768`-dim shared latent projection is compact and clean! `66.9 MiB` overlay, `0%` serving overhead).
+- **Automatic Prose KL Guardrail:** Passed on Attempt 0 with **`PPL = 4.6766`** (vs `main` **`4.6595`**), **`top1 = 95.02%`**, **`top10 = 9.32/10`**, **`KL = 0.0130`!!**
+
+| Mode (Mistral 5 Nano 95B-A7B, `--max-ctx 65536`) | R9700 VRAM Used | Short Avg MTP | Code MTP | Short Avg AR (`T=1`) | Strix `mmid` (MTP / AR) | R9700 Idle (MTP) | PCIe Traffic (MTP / AR) | Splits (MTP) | HumanEval (32) Acc / Med tok/s | GSM8K (32) Acc / Med tok/s |
+|---|---:|---:|---:|---:|---|---:|---|---:|---|---|
+| `main` EP (`NEMOCHONK_EXPERT_MODE=ep`) | `30.37 GiB` | `116.1 tok/s` | `108.3 tok/s` | `66.9 tok/s` | `8.50 / 2.78 ms` | `11.2%` | `2.63 / 0.67 MiB` | `143` | `90.6% (29/32)` / `135.4` | `62.5% (20/32)` / `132.6` |
+| `main` TP (default Asymmetric TP) | `27.29 GiB` | `126.2 tok/s` | `113.0 tok/s` | `78.7 tok/s` | `8.51 / 3.41 ms` | `8.6%` | `0.87 / 0.17 MiB` | `87` | — | — |
+| **HMA `12 GiB` (blind CLI, `2.1 min`)** | **`18.57 GiB` (-11.8 / -8.7 GiB!)** | **`125.2 tok/s`** | **`123.1 tok/s`** | **`77.6 tok/s (+16% vs EP)`** | **`4.48 (-47%) / 2.12 (-38% vs TP) ms`** | **`5.8%` (lowest!)** | **`0.71 (3.7x less) / 0.17 (4.0x less) MiB`** | **`87`** | **`87.5% (28/32)` / `147.4 (+9%)`** | **`59.4% (19/32)` / `141.3 (+7%)`** |
+
+**Task 3 Conclusion:** The exact same untouched CLI generalized blindly across both **tight fast-GPU memory splits (`16.8 -> 10 -> 8 GiB` on Qwen 3.8)** and a **completely different split MoE architecture (`nemochonk` hybrid dense+MoE MXFP4 with latent projection)** in `2.1-3.6 min`. On Mistral 5 Nano, HMA at `12 GiB` (`18.57 GiB` total R9700 VRAM — leaving `>13 GiB` free!) matched `main`'s `27.3 GiB` Asymmetric TP decode speed (`125.2` vs `126.2 tok/s` MTP, `77.6` vs `78.7 tok/s` AR), **beat `main` TP on Code (`123.1` vs `113.0 tok/s`)**, cut Strix Halo `mmid` nearly in half (`-47.4%`), slashed `main EP` PCIe traffic by `3.7x-4.0x`, and held Prose `KL = 0.0130` (`95.0%` top-1 agreement) and HumanEval/GSM8K within 1 sample of `main`.

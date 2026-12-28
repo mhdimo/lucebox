@@ -15,9 +15,7 @@ Supported architectures:
 """
 
 import argparse
-import glob
 import json
-import math
 import os
 import re
 import struct
@@ -49,7 +47,6 @@ GGML_TYPE_INFO = {
 
 def inspect_gguf(model_path):
     """Inspect GGUF shard(s) to extract arch, layer/expert counts, and exact mean bytes per routed expert."""
-    # Discover sibling shards if -00001-of-NNNNN
     m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", model_path)
     if m:
         n_shards = int(m.group(2))
@@ -107,7 +104,6 @@ def inspect_gguf(model_path):
                 if tm and nd >= 3:
                     il = int(tm.group(1))
                     bs, ts = GGML_TYPE_INFO.get(tt, (32, 18))
-                    # Bytes for ONE expert slice [dims[0], dims[1]]
                     n_elems_one = dims[0] * dims[1]
                     b_one = (n_elems_one // bs) * ts
                     exp_bytes_by_layer[il] = exp_bytes_by_layer.get(il, 0) + b_one
@@ -130,7 +126,7 @@ def run_cmd(cmd, env=None, capture=False):
         p = subprocess.run(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(p.stdout, flush=True)
         if p.returncode != 0:
-            raise RuntimeError(f"Command failed (rc={p.returncode}): { .join(cmd)}")
+            raise RuntimeError(f"Command failed (rc={p.returncode}): {' '.join(cmd)}")
         return p.stdout
     subprocess.run(cmd, env=e, check=True)
     return ""
@@ -147,8 +143,6 @@ def select_routing_policy(fast_budget_mb, total_routed_gib, n_used, attempt=0):
     """Step-time-guided routing policy scaled cleanly to fast-GPU budget and guardrail backoff."""
     hot_frac = min(1.0, (fast_budget_mb / 1024.0) / max(0.1, total_routed_gib))
     # Never prune hot experts (theta_hot=0) - proven critical for OOD Coding/Math!
-    # Under tighter budgets (lower hot_frac), keep cap slightly more generous so unseen
-    # OOD specialists survive while still cutting >50% of slow-memory work.
     if hot_frac >= 0.20:
         theta_cold = 0.085
         cap_base = 1
@@ -162,7 +156,6 @@ def select_routing_policy(fast_budget_mb, total_routed_gib, n_used, attempt=0):
         cap_base = 2
         cap_per_tok = 1
 
-    # Guardrail backoff if post-adaptation KL exceeded max_kl
     if attempt > 0:
         theta_cold = round(theta_cold * (0.80 ** attempt), 4)
         cap_base += attempt
@@ -195,16 +188,15 @@ def main():
     t0 = time.perf_counter()
     os.makedirs(args.out_dir, exist_ok=True)
 
-    # 1. Auto-inspect GGUF architecture & exact per-expert byte size
     meta = inspect_gguf(args.model)
     arch = meta.get("arch", "")
-    print(f"[hma_adapt] Detected GGUF: arch={arch} layers={meta.get(n_layer)} "
-          f"moe_layers={meta.get(n_moe_layers)} experts={meta.get(n_expert)} "
-          f"used={meta.get(n_expert_used)} bytes/expert={meta[bytes_per_expert]:,.0f} "
-          f"total_routed={meta[total_routed_gib]:.2f} GiB", flush=True)
+    print(f"[hma_adapt] Detected GGUF: arch={arch} layers={meta.get('n_layer')} "
+          f"moe_layers={meta.get('n_moe_layers')} experts={meta.get('n_expert')} "
+          f"used={meta.get('n_expert_used')} bytes/expert={meta['bytes_per_expert']:,.0f} "
+          f"total_routed={meta['total_routed_gib']:.2f} GiB", flush=True)
 
     if arch not in ("qwen4exp", "nemochonk"):
-        raise ValueError(f"Unsupported architecture {arch} (supported: qwen4exp, nemochonk)")
+        raise ValueError(f"Unsupported architecture '{arch}' (supported: qwen4exp, nemochonk)")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     build_manifest_py = os.path.join(script_dir, "build_manifest.py")
@@ -212,7 +204,6 @@ def main():
     qwen_adapt_bin = os.path.join(args.build_dir, "hma_qwen4exp_adapt")
     nemo_tool_bin = os.path.join(args.build_dir, "hma_nemochonk_tool")
 
-    # 2. Measure Prose routing profile (O(1) VRAM streaming)
     routes_csv = args.routes_csv
     if not routes_csv:
         routes_csv = os.path.join(args.out_dir, "routes_prose.csv")
@@ -234,7 +225,6 @@ def main():
                 "--out-csv", routes_csv, "--out-stats", stats_json,
             ])
 
-    # Prepare reference logits once if guardrail is enabled
     eval_text = args.eval_text
     ref_bin = args.ref_bin
     if not args.skip_guardrail and eval_text:
@@ -255,7 +245,6 @@ def main():
                     "--save-ref", ref_bin,
                 ])
 
-    # 3. Build manifest + O(1)-VRAM closed-form weight adaptation + KL guardrail loop
     guardrail_history = []
     final_eval = None
     for attempt in range(3):
@@ -280,7 +269,6 @@ def main():
             "--theta-scale-by-entropy",
         ])
 
-        # Streaming O(1)-VRAM closed-form weight adaptation (Prose-only)
         if arch == "qwen4exp":
             run_cmd([
                 qwen_adapt_bin, args.model,
@@ -307,7 +295,6 @@ def main():
         if args.skip_guardrail or not eval_text:
             break
 
-        # Post-adaptation Prose KL guardrail
         if arch == "qwen4exp":
             out_txt = run_cmd([
                 qwen_eval_bin, args.model,
@@ -330,9 +317,9 @@ def main():
         })
         final_eval = ev
         if ev and ev["kl"] <= args.max_kl:
-            print(f"[hma_adapt] Guardrail PASSED: Prose PPL={ev[ppl]:.4f} top1={ev[top1_pct]:.2f}% KL={ev[kl]:.4f} <= {args.max_kl}", flush=True)
+            print(f"[hma_adapt] Guardrail PASSED: Prose PPL={ev['ppl']:.4f} top1={ev['top1_pct']:.2f}% KL={ev['kl']:.4f} <= {args.max_kl}", flush=True)
             break
-        print(f"[hma_adapt] Guardrail backoff triggered (KL={ev[kl] if ev else N/A} > {args.max_kl}), relaxing policy...", flush=True)
+        print(f"[hma_adapt] Guardrail backoff triggered (KL={ev['kl'] if ev else 'N/A'} > {args.max_kl}), relaxing policy...", flush=True)
 
     total_s = time.perf_counter() - t0
     summary = {

@@ -271,7 +271,7 @@ static void print_usage(const char * prog) {
         "  --decode-kv-offload-mb <auto|N> RAM budget for active KV suspension (default: auto)\n"
         "                              N is MiB; 0 disables.\n"
         "  --max-concurrency <N>  Maximum concurrent decode sequences (1..10)\n"
-        "                         (default: 1; qwen4exp: 2..10 full-cache slots;\n"
+        "                         (default: 1, nemochonk: 2; qwen4exp/nemochonk: 2..10 full-cache slots;\n"
         "                          other models: N > 1 enables paged attention)\n"
         "  --admission-coalesce-ms <N>  Idle-to-busy batching window\n"
         "                               (default: 20; 0 disables)\n"
@@ -503,6 +503,7 @@ struct ModelOptions {
     bool fast_rollback_forced_off = false;
     bool target_split_fast_rollback_cli = false;
     bool prefix_cache_slots_set = false;
+    bool max_concurrency_set = false;
     // --agent-turn-cache (true) or --no-agent-turn-cache (false); unset turns
     // it on wherever it can run (resolve_agent_turn_cache).
     std::optional<bool> agent_turn_cache;
@@ -983,6 +984,7 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                     "[server] --max-concurrency must be an integer\n");
                 return 2;
             }
+            model.max_concurrency_set = true;
         } else if (std::strcmp(argv[i], "--admission-coalesce-ms") == 0 &&
                    i + 1 < argc) {
             const char * value = argv[++i];
@@ -1473,6 +1475,11 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         std::fprintf(stderr, "[server] --max-concurrency must be positive for model '%s'\n",
             sconfig.model_name.c_str());
         return 2;
+    }
+    if (!model.max_concurrency_set && !bargs.paged_attention && bargs.max_concurrency == 1) {
+        if (inspect_gguf_model_info(bargs.model_path.c_str()).arch == "nemochonk") {
+            bargs.max_concurrency = 2;
+        }
     }
     // qwen4exp, nemochonk, and inkling2 own full per-slot caches; other concurrent engines use paging.
     if (bargs.max_concurrency > 1) {
@@ -3348,7 +3355,12 @@ static int list_devices(const char * model_path) {
     }
     const GgufModelInfo info = inspect_gguf_model_info(model_path);
     // The KV cache at the default --max-ctx, as a plain launch would size it.
-    const uint64_t kv_bytes = gguf_kv_cache_bytes(model_path, DevicePlacement{}.max_ctx);
+    GgufKvCacheOptions list_kv_opts;
+    if (info.arch == "nemochonk") {
+        list_kv_opts.max_concurrency = 2;
+    }
+    const uint64_t kv_bytes =
+        gguf_kv_cache_bytes(model_path, DevicePlacement{}.max_ctx, list_kv_opts);
     std::printf("model arch=%s size_mib=%llu kv_mib=%llu path=%s\n",
         info.arch.empty() ? "unknown" : info.arch.c_str(),
         (unsigned long long) (model_bytes >> 20), (unsigned long long) (kv_bytes >> 20),

@@ -1,17 +1,19 @@
-// Two-slot concurrent serving for NemoChonk. Each slot owns its own KV /
-// recurrent cache and MTP state; the scheduler drives both slots through
-// step(). Weights and the execution graph are shared, and the slots are
-// advanced sequentially inside one step (single scheduler thread).
+// Dynamic multi-slot concurrent serving for NemoChonk (C = 1..LUCE_MAX_CONCURRENCY).
+// Each slot owns its own KV cache (and optional MTP state) with recurrent GDN
+// states packed in a shared NemochonkSlotStates slab. Single-slot decode runs
+// through the untouched solo path; multi-slot decode batches AR (B = 2..C) and
+// greedy MTP verify (B = 2..4) across all active sequences.
 #pragma once
 
 #include "common/batching/batch_engine.h"
 #include "common/batching/batch_slot_manager.h"
+#include "common/batching/moe_batch_policy.h"
 #include "common/model_backend.h"
+#include "common/paged_attention_config.h"
 #include "common/pinned_transfer.h"
 #include "nemochonk_cache.h"
 #include "nemochonk_image_prompt.h"
 
-#include <array>
 #include <memory>
 #include <random>
 #include <string>
@@ -25,18 +27,20 @@ struct NemochonkL1TestAccess;
 class NemochonkBatchEngine final : public BatchEngine {
     friend struct NemochonkL1TestAccess;
 public:
-    static constexpr int kSlots = 2;
+    static constexpr int kMaxBatchedVerifySlots = 4;
+    static constexpr int kMaxBatchedWorkspaces = kNemochonkMaxBatchedWorkspaces;
 
-    explicit NemochonkBatchEngine(NemochonkBackend & backend, int max_slots = kSlots);
+    explicit NemochonkBatchEngine(NemochonkBackend & backend);
     ~NemochonkBatchEngine() override;
 
     NemochonkBatchEngine(const NemochonkBatchEngine &) = delete;
     NemochonkBatchEngine & operator=(const NemochonkBatchEngine &) = delete;
 
-    // Allocates the second cache when slot_count_ >= 2. Returns false if the device is out of memory.
-    bool init();
-    // Invalidates and frees cached stable graphs held on slot 1's cache (e.g.
-    // before park() frees weight buffers).
+    // Allocates caches for slots 1..n_slots-1. Returns false if the device is
+    // out of memory.
+    bool init(int n_slots, int n_mtp_slots);
+    // Invalidates and frees cached stable graphs held on extra caches and all
+    // batched decode/verify workspaces (e.g. before park() frees weight buffers).
     void clear_stable_graphs();
     // Flushes any deferred checkpoints and clears live L1 residency state on
     // all slots (e.g. around park()/unpark() or cache zeroing).
@@ -44,13 +48,13 @@ public:
     bool flush_deferred_slot(int slot);
     void flush_all_deferred_slots();
     void clear_deferred_checkpoint_ref(int cp_idx);
-    bool has_cache1() const { return cache1_ready_ && cache1_.buf != nullptr; }
-    const NemochonkCache & cache1() const { return cache1_; }
+    int cache_count() const;
+    const NemochonkCache & cache_at(int i) const;
     uint64_t host_state_bytes() const;
     void append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const;
 
-    int slot_count() const override { return slot_count_; }
+    int slot_count() const override { return n_slots_; }
     int max_context() const override;
 
     AdmitResult admit(uint64_t request_id,
@@ -125,13 +129,17 @@ private:
     static constexpr int kPrefixCheckpoints = ModelBackend::kMaxSlots;
 
     NemochonkBackend & owner_;
-    int slot_count_ = kSlots;
-    NemochonkCache cache1_;
-    bool cache1_ready_ = false;
-    Slot slots_[kSlots];
+    int n_slots_ = 1;
+    int n_mtp_slots_ = 0;
+    std::vector<NemochonkCache> extra_caches_;
+    std::vector<Slot> slots_;
+    std::vector<NemochonkBatchedWorkspace> batched_ws_;
+    uint64_t ws_use_seq_ = 0;
+    MoeBatchedSpecArbiter spec_arbiter_;
     uint64_t use_seq_ = 0;
     PinnedTransfer transfer_;
 
+    int active_slots() const;
     NemochonkCache & cache_of(int slot);
     const NemochonkCache & cache_of(int slot) const;
     int pick_slot(const std::vector<int32_t> & prompt, int restore_tokens = 0) const;
@@ -155,12 +163,21 @@ private:
 
     PrefillOutput prefill_slot(int slot, int max_tokens);
     DecodeOutput decode_slot(int slot, int32_t input_token, bool allow_spec);
-    enum class PairStatus { Ineligible, Ok, Fatal };
+    enum class BatchStatus { Ineligible, Ok, Fatal };
     DecodeOutput decode_ar(int slot, int32_t input_token);
     DecodeOutput decode_mtp(int slot, int32_t input_token, int k);
-    PairStatus decode_mtp_pair(const StepInput & in0, const StepInput & in1,
-                               DecodeOutput & out0, DecodeOutput & out1,
-                               std::string & fatal_error);
+    bool can_verify_mtp_batch(const std::vector<StepInput> & inputs) const;
+    NemochonkBatchedWorkspace & select_batched_workspace(
+        const NemochonkCache * const * caches, int n_slots,
+        int rows_per_slot, bool verify, bool want_hidden,
+        bool full_logits, bool need_greedy);
+    BatchStatus decode_ar_batch(const std::vector<StepInput> & inputs,
+                                bool record_arbiter_plain,
+                                std::vector<DecodeOutput> & outputs,
+                                std::string & fatal_error);
+    BatchStatus decode_mtp_batch(const std::vector<StepInput> & inputs,
+                                 std::vector<DecodeOutput> & outputs,
+                                 std::string & fatal_error);
     bool rollback_slot(int slot, int total_rows, int retained_rows);
     bool embed_tokens(const int32_t * tokens, int n, std::vector<float> & out);
 };

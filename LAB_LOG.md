@@ -368,3 +368,18 @@ Ran the exact same untouched `hma_adapt.py --fast-budget-mb 12288` on `NemoChonk
 | **HMA `12 GiB` (blind CLI, `2.1 min`)** | **`18.57 GiB` (-11.8 / -8.7 GiB!)** | **`125.2 tok/s`** | **`123.1 tok/s`** | **`77.6 tok/s (+16% vs EP)`** | **`4.48 (-47%) / 2.12 (-38% vs TP) ms`** | **`5.8%` (lowest!)** | **`0.71 (3.7x less) / 0.17 (4.0x less) MiB`** | **`87`** | **`87.5% (28/32)` / `147.4 (+9%)`** | **`59.4% (19/32)` / `141.3 (+7%)`** |
 
 **Task 3 Conclusion:** The exact same untouched CLI generalized blindly across both **tight fast-GPU memory splits (`16.8 -> 10 -> 8 GiB` on Qwen 3.8)** and a **completely different split MoE architecture (`nemochonk` hybrid dense+MoE MXFP4 with latent projection)** in `2.1-3.6 min`. On Mistral 5 Nano, HMA at `12 GiB` (`18.57 GiB` total R9700 VRAM — leaving `>13 GiB` free!) matched `main`'s `27.3 GiB` Asymmetric TP decode speed (`125.2` vs `126.2 tok/s` MTP, `77.6` vs `78.7 tok/s` AR), **beat `main` TP on Code (`123.1` vs `113.0 tok/s`)**, cut Strix Halo `mmid` nearly in half (`-47.4%`), slashed `main EP` PCIe traffic by `3.7x-4.0x`, and held Prose `KL = 0.0130` (`95.0%` top-1 agreement) and HumanEval/GSM8K within 1 sample of `main`.
+
+---
+
+## Run 07 (Bonus 3rd Split MoE) — DeepSeek V4.1 Flash (`LuceDS41-128G`, 40 MoE Layers, 384 Experts Top-6, LuceQuant LUT-VQ + `Q8_0` Shared Experts)
+
+### Hypothesis (committed BEFORE implementation & runs)
+- **Why this is the ultimate head-to-head test:** `luceds41-128g` is Lucebox's *own* flagship tuned two-chip profile (`placement_luceds41_128g.json` placing 1,328 hot LUT-VQ experts on R9700 + `router_bias_luceds41_128g_40x384_f32.bin` `-1.25 * sd` static router penalty on 14,032 cold experts + 75 protected massive experts + DSpark drafter). Yet in Run 02 it still spent **`23.71 ms`** in Strix Halo `mmid` during DSpark verify (`50.85 ms` span, `53.3 tok/s`, R9700 idle `21%`) and **`8.90 ms`** Strix `mmid` on `T=1` AR (`33.0 tok/s`).
+- **Architectural findings in `main`'s `deepseek4`:**
+  1. Both `T=1` AR (`fused_hybrid_decode`) and `T=2..5` DSpark verify flow through one choke point: `ds4_build_fused_verify_graph` -> `build_moe_hybrid_ffn_graph` -> `ggml_moe_spec_budget` (`moe-fused.cu`).
+  2. `main`'s existing `--verify-expert-budget` (`moe_spec_budget_kernel` + `moe_spec_renorm_kernel`) exhibits the **exact same two walls/flaws** we proved on Task 4 & Qwen 3.8: (a) unconditional `t=0` root-hogging instead of rank-fair scoring across draft tokens; (b) `ggml_moe_spec_renorm` surviving-weight inflation (`orig_sum / kept_sum`) with zero weight adaptation; and (c) `n_tokens >= 2` only (zero `T=1` AR cold reduction).
+  3. All 40 MoE layers have a plain `GGML_TYPE_Q8_0` shared-expert down projection (`blk.<il>.ffn_down_shexp.weight`, `[2304, 5120]`) resident on the fast R9700.
+- **Expected outcome:** Plugging our HMA cold-only confidence gate + rank-fair batch-union cap (`no_renorm`, active for both `T=1` AR and `T=2..5` DSpark verify) on top of `luceds41-128g`'s hot placement, paired with streaming $O(1)$-VRAM `2304x2304` closed-form CV ridge adaptation folded in-place into `blk.<il>.ffn_down_shexp.weight` (`Q8_0`, `0%` serving overhead, calibrated strictly on Prose only), should:
+  1. Cut Strix Halo `mmid` by **>50%** on DSpark verify (`23.7 -> <= 11 ms`) and substantially on `T=1` AR (`8.9 -> <= 5.5 ms`),
+  2. Boost DSpark decode speed well above `luceds41-128g` (`53.3 -> ~65-80+ tok/s`) and reduce R9700 idle (`21% -> <= 10%`),
+  3. Outperform `main + --verify-expert-budget` on held-out Prose PPL/KL and Coding/Math (HumanEval / GSM8K) thanks to rank-fair capping, `no_renorm`, and `Q8_0` shared-expert ridge compensation.

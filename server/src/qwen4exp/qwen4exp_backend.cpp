@@ -1746,6 +1746,8 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
 
     long long drafts = 0, accepted = 0, steps = 0;
     std::array<long long, QWEN4EXP_MTP_MAX_VERIFY> width_steps{};
+    std::array<long long, QWEN4EXP_MTP_MAX_VERIFY> pos_offered{};
+    std::array<long long, QWEN4EXP_MTP_MAX_VERIFY> pos_accepted{};
     const int decode_ctx = pos;
     const bool adaptive = spec && cfg_.verify_width == 0;
     if (adaptive) {
@@ -1843,6 +1845,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         ++width_steps[step.k];
         drafts += step.k;
         accepted += step.decision.n_accepted;
+        for (int p = 1; p <= step.k && p < QWEN4EXP_MTP_MAX_VERIFY; ++p) {
+            ++pos_offered[(size_t) p];
+            if (p <= step.decision.n_accepted) ++pos_accepted[(size_t) p];
+        }
         draft_s += step.draft_s;
         const int retained = step.decision.n_emitted;
         next = step.decision.emitted[retained - 1];
@@ -1909,11 +1915,19 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
             std::snprintf(item, sizeof(item), "%s%d:%.1f", width_costs.empty() ? "" : ",", w, ms);
             width_costs += item;
         }
+        std::string pos_acc;
+        for (int p = 1; p < QWEN4EXP_MTP_MAX_VERIFY; ++p) {
+            if (pos_offered[(size_t) p] <= 0) continue;
+            char item[40];
+            std::snprintf(item, sizeof(item), "%s%d:%lld/%lld", pos_acc.empty() ? "" : ",",
+                          p, pos_accepted[(size_t) p], pos_offered[(size_t) p]);
+            pos_acc += item;
+        }
         std::fprintf(stderr,
             "[qwen4exp-mtp] k=%d drafts=%lld accepted=%lld rate=%.3f tokens_per_step=%.3f draft_ms=%.2f decode=%.2f tok/s "
             "adaptive=%d steps_k1=%lld steps_k2=%lld steps_k3=%lld steps_k4=%lld steps_k5=%lld steps_k6=%lld steps_k7=%lld "
             "verify_builds=%llu verify_replays=%llu draft_builds=%llu draft_replays=%llu width_ms=%s "
-            "lookup=%d lookup_rounds=%lld lookup_drafts=%lld lookup_accepted=%lld top_n=%d top_rows=%d top_misses=%d\n",
+            "lookup=%d lookup_rounds=%lld lookup_drafts=%lld lookup_accepted=%lld top_n=%d top_rows=%d top_misses=%d pos_acc=%s\n",
             cache_.mtp_draft, drafts, accepted, (double) accepted / (double) drafts, steps > 0 ? decoded / (double) steps : 0.0,
             1e3 * draft_s / (double) drafts, result.decode_s > 0.0 ? decoded / result.decode_s : 0.0,
             (int) adaptive, width_steps[1], width_steps[2], width_steps[3], width_steps[4],
@@ -1923,7 +1937,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
             (unsigned long long) (draft_graphs(&Qwen4ExpDecodeWorkspace::builds) - draft_builds0),
             (unsigned long long) (draft_graphs(&Qwen4ExpDecodeWorkspace::replays) - draft_replays0),
             width_costs.c_str(), (int) use_lookup, lookup_rounds, lookup_drafts, lookup_accepted, top_n, top_rows,
-            top_misses);
+            top_misses, pos_acc.c_str());
     }
 
     guard.complete = true;

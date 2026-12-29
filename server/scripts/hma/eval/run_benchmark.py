@@ -155,6 +155,7 @@ def main():
     ap.add_argument("--math500", type=int, default=0)
     ap.add_argument("--speed", action="store_true")
     ap.add_argument("--gen-tokens", type=int, default=256)
+    ap.add_argument("--eval-max-tokens", type=int, default=0)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("server_args", nargs=argparse.REMAINDER, help="Args passed after `--` to luce_server")
     args = ap.parse_args()
@@ -205,6 +206,7 @@ def main():
             "--gsm8k", str(args.gsm8k),
             "--math500", str(args.math500),
             "--gen-tokens", str(args.gen_tokens),
+            "--eval-max-tokens", str(args.eval_max_tokens),
             "--out", eval_json_path,
         ]
         if args.speed:

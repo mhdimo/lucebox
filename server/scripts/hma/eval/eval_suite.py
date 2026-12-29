@@ -410,6 +410,7 @@ def main():
     ap.add_argument("--math500", type=int, default=32, help="Number of MATH-500 problems (0=skip)")
     ap.add_argument("--speed", action="store_true", help="Run short + 4K/16K TTFT & decode speed benchmark")
     ap.add_argument("--gen-tokens", type=int, default=256)
+    ap.add_argument("--eval-max-tokens", type=int, default=0, help="Override max_tokens for HumanEval/GSM8K/MATH-500 (0 = defaults 512/512/768)")
     ap.add_argument("--out", required=True, help="Output JSON path")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
@@ -427,6 +428,7 @@ def main():
             args.url,
             os.path.join(args.datasets_dir, "humaneval.jsonl"),
             limit=args.humaneval,
+            max_tokens=(args.eval_max_tokens or 512),
             verbose=args.verbose,
         )
     if args.gsm8k > 0:
@@ -434,6 +436,7 @@ def main():
             args.url,
             os.path.join(args.datasets_dir, "gsm8k_test.jsonl"),
             limit=args.gsm8k,
+            max_tokens=(args.eval_max_tokens or 512),
             verbose=args.verbose,
         )
     if args.math500 > 0:
@@ -441,6 +444,7 @@ def main():
             args.url,
             os.path.join(args.datasets_dir, "math500_test.jsonl"),
             limit=args.math500,
+            max_tokens=(args.eval_max_tokens or 768),
             verbose=args.verbose,
         )
 

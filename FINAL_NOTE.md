@@ -22,15 +22,17 @@ We built an end-to-end **Heterogeneous Model Adaptation (HMA)** pipeline (`--hma
 ## 2. Scorecards Across All 4 Tasks
 
 ### Tasks 1 & 2 — Primary Model: Qwen 3.8 Flash-Next (125B-A10B, 48 MoE Layers, 512 Experts Top-10, `UD-Q4_K_XL`)
-*(All runs: HIP Graphs ON, `--max-ctx 65536`, strictly Prose-only calibration.)*
+*(All runs: HIP Graphs ON, `--max-ctx 65536`, strictly Prose-only calibration. Primary headline comparison uses **one single frozen configuration** (`r06_f_final`, `th_c=0.075`, `th_h=0`, `cap=2+1*T`, rank-fair + early-layer protection `L00–L05`, `3.4 min` adapt, `54.8 MiB` overlay) against `main` under the exact same warm harness and un-truncated `max_tokens=1024` across all 160 held-out Coding + Math problems — zero cross-config cherry-picking.)*
 
-| Configuration | Adapt Cost / Overlay | Held-out Prose PPL (`B=4 1024` / `B=1 512`) | HumanEval (64) Acc / Med tok/s | GSM8K (64) Acc / Med tok/s | MATH-500 (32) Acc / Med tok/s | MTP Short Avg / 16K | AR (`T=1`) | Strix `mmid` (MTP / AR) | R9700 Idle (MTP) | PCIe (MTP) |
-|---|---:|---|---:|---:|---:|---|---:|---|---:|---:|
-| **`main` baseline** | — | `1.854 / 1.658` | `89.1% (57/64)` / `114.3` | `89.1% (57/64)` / `94.3` | `53.1% (17/32)` / `94.5` | `79.3 / 55.2` | `59.4 tok/s` | `14.39 / 6.51 ms` | `33%` | `3.60 MiB` |
-| `main + --expert-placement` | 30s CSV | `1.854 / 1.658` | — | — | — | `90.4 / 61.0` | `46.0 (-22%)` | `9.73 / 3.22 ms` | `18%` | `17.48 MiB` |
-| **HMA Best Balanced (`r06_c` + rank-fair)** | `3.5m` / `64.7 MiB` | `1.932` (`KL 0.172`) | **`82.8% (53/64)`** / **`184.7 (1.62x)`** | `84.4%*` / `137.1` | `50.0%*` / `133.7` | `101.5* / 72.0*` | **`59.2 tok/s`** | **`4.62 (-68%) / 2.59 (-60%) ms`** | **`9%`** | **`3.42 MiB`** |
-| **HMA Safest (`r06_f_final`, `L00..05` prot.)** | **`3.4m` / `54.8 MiB`** | **`1.886 / 1.622`** (`KL 0.120`) | `78.1% (50/64)**` / **`165.3 (1.45x)`** | **`85.9% (55/64)`** / **`134.0 (1.42x)`** | **`59.4% (19/32, +6.3%)`** / **`130.9 (1.39x)`** | **`106.8 (1.35x) / 72.9 (1.32x)`** | **`59.1 tok/s`** | **`5.42 (-62%) / 2.96 (-55%) ms`** | **`10%`** | **`3.51 MiB`** |
-| HMA Max-Speed (`r06_b`, `th_h=0.08` abl.) | `3.5m` / `79.7 MiB` | `2.051` (`KL 0.359`) | `70.3%` / `158.7` | `85.9%` / `139.7 (1.48x)` | `53.1%` / `138.3 (1.46x)` | **`116.0 (1.46x) / 75.0 (1.36x)`** | `59.1 tok/s` | **`3.51 (-76%) / 2.22 (-66%) ms`** | **`8%`** | `3.51 MiB` |
+#### Single-Config Un-Truncated Scorecard (`max_tokens=1024`, Identical Warm Harness, Strictly Prose-Only Calibration)
+| Configuration | Short Avg MTP (Prose / Code / Math) | 4K / 16K MTP (Cold TTFT) | HumanEval (64) Acc / Med tok/s | GSM8K (64) Acc / Med tok/s | MATH-500 (32) Acc / Med tok/s | 3-Domain Macro Acc (Total / 160) | Held-out Prose PPL (`B=4 1024` / `B=1 512`) | AR (`T=1`) | Strix `mmid` (MTP / AR) | R9700 Idle (MTP) | PCIe (MTP) |
+|---|---:|---|---:|---:|---:|---:|---|---:|---|---:|---:|
+| **`main` baseline** | `80.2 tok/s` (`63.3 / 82.5 / 94.9`) | `58.1 / 55.8` (`2.27s / 8.07s`) | `92.2% (59/64)` / `113.7` | `96.9% (62/64)` / `93.5` | `56.3% (18/32)` / `94.8` | `81.8%` (`139/160`) | `1.854 / 1.658` | `59.4 tok/s` | `14.45 / 6.51 ms` | `32.7%` (`9.13 ms`) | `3.61 MiB` |
+| `main + --expert-placement`* | `90.4 tok/s` | `69.6 / 61.0` (`1.97s / 6.91s`) | — | — | — | — | `1.854 / 1.658` | `46.0 (-22%)` | `9.73 / 3.22 ms` | `18.0%` (`5.51 ms`) | `17.48 MiB` |
+| **HMA `r06_f_final` (Recommended, single frozen config)** | **`107.4 tok/s (1.34×)`** (`75.8 / 112.4 / 133.9`) | **`70.3 / 67.8 (1.21–1.22×)`** (`2.12s / 7.83s`) | **`87.5% (56/64)`** / **`167.2 (1.47×)`** | **`93.8% (60/64)`** / **`132.7 (1.42×)`** | **`62.5% (20/32, +6.3%!)`** / **`130.9 (1.38×)`** | **`81.3% (-0.5%!)`** (`136/160`) | **`1.886 / 1.622`** (`KL 0.120`) | **`59.1 tok/s`** (`1.28×` vs `main+pl`) | **`5.43 (-62%) / 2.96 (-55%) ms`** (`Strix act -76% / -78%`) | **`9.9%` (`2.29 ms`)** | **`3.42 MiB` (`5.1×` less)** |
+| HMA `r06_c + rankfair` (Faster / tighter cap `1+1*T`, single config) | `100.9 tok/s (1.26×)` (`72.5 / 113.9 / 116.2`) | `69.7 / 69.6 (1.20–1.25×)` (`2.12s / 7.79s`) | `79.7% (51/64)` / **`174.8 (1.54×)`** | `92.2% (59/64)` / **`138.9 (1.49×)`** | **`62.5% (20/32, +6.3%!)`** / **`136.3 (1.44×)`** | `78.1%` (`130/160`) | `1.932` (`KL 0.172`) | `59.2 tok/s` | **`4.71 (-67%) / 2.59 (-60%) ms`** | **`8.6%` (`1.97 ms`)** | **`3.42 MiB`** |
+
+*(\*`main + --expert-placement` measured in Run 03 with 18 GiB requested -> capped at 11.6 GiB by default `chunk=16384`. Note on earlier `max_tokens=512` sweep: at `512` tokens, `r06_f_final` hit unclosed markdown fence cutoffs on 8/14 HumanEval misses (`78.1%`); raising the generation cap to `1024` for both `main` and HMA empirically resolved those cutoffs, moving `r06_f_final` to `87.5% (56/64)` vs `main` `92.2% (59/64)`, GSM8K `93.8% (60/64)` vs `96.9% (62/64)`, and MATH-500 `62.5% (20/32)` vs `56.3% (18/32)` — within `-0.5%` macro average across all 3 domains. Peak VRAM: `27.88 / 31.86 GiB` R9700, `72.98 / 128 GiB` Strix.)*
 
 - **Per-Layer GPU Timeline Breakdown (`LUCE_SPLIT_TIMELINE`, Qwen 3.8 `main` vs HMA `r06_f_final`, median across 10 steady-state steps):**
 

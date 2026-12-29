@@ -153,5 +153,24 @@ class TestHmaTooling(unittest.TestCase):
         self.assertGreater(b0["u_cold_b5_prose"], 3.0 * b0["u_cold_b1_prose"])
 
 
+    def test_per_layer_timeline_artifacts_valid(self):
+        import csv
+        import xml.etree.ElementTree as ET
+        csv_path = os.path.join(HMA_DIR, "per_layer_timeline.csv")
+        svg_path = os.path.join(HMA_DIR, "per_layer_timeline.svg")
+        self.assertTrue(os.path.isfile(csv_path))
+        self.assertTrue(os.path.isfile(svg_path))
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 48)
+        self.assertEqual([int(r["layer"]) for r in rows], list(range(48)))
+        for r in rows:
+            self.assertGreater(float(r["main_mtp_strix_mmid_ms"]), float(r["hma_mtp_strix_mmid_ms"]))
+            self.assertGreater(float(r["main_mtp_r9700_idle_ms"]), float(r["hma_mtp_r9700_idle_ms"]))
+            self.assertGreater(int(r["hot_experts"]), 0)
+        root = ET.parse(svg_path).getroot()
+        self.assertTrue(root.tag.endswith("svg"))
+
+
 if __name__ == "__main__":
     unittest.main()

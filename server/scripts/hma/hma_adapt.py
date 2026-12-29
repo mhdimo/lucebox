@@ -86,11 +86,11 @@ def inspect_gguf(model_path):
                 if k == "general.architecture" and isinstance(v, str):
                     meta["arch"] = v
                 elif isinstance(v, bytes) and len(v) == 4:
-                    if k.endswith(".block_count"):
+                    if k.endswith(".block_count") or k.endswith(".num_hidden_layers"):
                         meta["n_layer"] = struct.unpack("<I", v)[0]
-                    elif k.endswith(".expert_count"):
+                    elif k.endswith(".expert_count") or k.endswith(".n_routed_experts"):
                         meta["n_expert"] = struct.unpack("<I", v)[0]
-                    elif k.endswith(".expert_used_count"):
+                    elif k.endswith(".expert_used_count") or k.endswith(".num_experts_per_tok"):
                         meta["n_expert_used"] = struct.unpack("<I", v)[0]
                     elif k.endswith(".embedding_length"):
                         meta["n_embd"] = struct.unpack("<I", v)[0]
@@ -181,6 +181,9 @@ def main():
     ap.add_argument("--max-kl", type=float, default=0.22,
                     help="Post-adaptation Prose KL guardrail (auto-backs off theta_cold if exceeded)")
     ap.add_argument("--skip-guardrail", action="store_true")
+    ap.add_argument("--ds4-placement", default="server/share/deepseek41/placement_luceds41_128g.json")
+    ap.add_argument("--ds4-router-bias", default="server/share/deepseek41/router_bias_luceds41_128g_40x384_f32.bin")
+    ap.add_argument("--ds4-protected-experts", default="server/share/deepseek41/massive_experts_luceds41_128g.json")
     ap.add_argument("--target-gpu", type=int, default=0)
     ap.add_argument("--expert-gpu", type=int, default=1)
     args = ap.parse_args()
@@ -195,16 +198,94 @@ def main():
           f"used={meta.get('n_expert_used')} bytes/expert={meta['bytes_per_expert']:,.0f} "
           f"total_routed={meta['total_routed_gib']:.2f} GiB", flush=True)
 
-    if arch not in ("qwen4exp", "nemochonk"):
-        raise ValueError(f"Unsupported architecture '{arch}' (supported: qwen4exp, nemochonk)")
+    if arch not in ("qwen4exp", "nemochonk", "deepseek41"):
+        raise ValueError(f"Unsupported architecture '{arch}' (supported: qwen4exp, nemochonk, deepseek41)")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     build_manifest_py = os.path.join(script_dir, "build_manifest.py")
     qwen_eval_bin = os.path.join(args.build_dir, "hma_qwen4exp_eval")
     qwen_adapt_bin = os.path.join(args.build_dir, "hma_qwen4exp_adapt")
     nemo_tool_bin = os.path.join(args.build_dir, "hma_nemochonk_tool")
+    ds4_tool_bin = os.path.join(args.build_dir, "hma_deepseek4_tool")
 
     routes_csv = args.routes_csv
+    if arch == "deepseek41":
+        # DeepSeek V4.1 Flash uses LuceQuant LUT-VQ hot/cold placement + HMA rank-fair cap + Q8_0 shared-expert ridge.
+        ds4_env = os.environ.copy()
+        ds4_env["LUCE_EXPERT_BUDGET_MB"] = str(int(args.fast_budget_mb))
+        ds4_common = [
+            ds4_tool_bin, args.model,
+            "--target-gpu", str(args.target_gpu), "--expert-gpu", str(args.expert_gpu),
+        ]
+        if os.path.isfile(args.ds4_placement):
+            ds4_common += ["--placement", args.ds4_placement]
+        if os.path.isfile(args.ds4_router_bias):
+            ds4_common += ["--router-bias", args.ds4_router_bias]
+        if os.path.isfile(args.ds4_protected_experts):
+            ds4_common += ["--protected-experts", args.ds4_protected_experts]
+
+        ref_bin = args.ref_bin
+        eval_text = args.eval_text or args.calib_text
+        if not args.skip_guardrail and eval_text and (not ref_bin or not os.path.isfile(ref_bin)):
+            ref_bin = os.path.join(args.out_dir, "main_ref.bin")
+            run_cmd(ds4_common + [
+                "--eval-ppl", eval_text, "--tokens", str(args.eval_tokens), "--batch", "4",
+                "--save-ref", ref_bin,
+            ], env=ds4_env)
+
+        guardrail_history = []
+        final_eval = None
+        n_layer = int(meta.get("n_layer", 40))
+        n_expert = int(meta.get("n_expert", 384))
+        n_used = int(meta.get("n_expert_used", 6))
+        for attempt in range(3):
+            th_c = max(0.05, round(0.11 - 0.02 * attempt, 3))
+            cb = 2 + attempt
+            layers_cfg = []
+            for il in range(n_layer):
+                layers_cfg.append({
+                    "layer": il, "hot_experts": [],
+                    "theta_cold": round(th_c * 0.55, 3) if il < 4 else th_c,
+                    "theta_hot": 0.0, "cap_base": (cb + 1) if il < 4 else cb, "cap_per_tok": 1,
+                })
+            mf = {
+                "version": 1, "arch": "deepseek41", "n_layer": n_layer,
+                "n_expert": n_expert, "n_expert_used": n_used,
+                "target_budget_mb": int(args.fast_budget_mb),
+                "disable_prefetch": False, "disable_ahead": False,
+                "surrogate_redirect": False, "prefix_safe_cap": True, "renorm_beta": 0.0,
+                "weights_overlay": "", "layers": layers_cfg,
+            }
+            with open(os.path.join(args.out_dir, "hma_manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(mf, f, indent=2)
+
+            adapt_cmd = ds4_common + [
+                "--adapt-dir", args.out_dir, "--calib-text", args.calib_text,
+                "--tokens", str(min(args.adapt_tokens, 4096)), "--verify-width", "4",
+                "--min-alpha", "0.03", "--update-manifest",
+            ]
+            if not args.skip_guardrail and eval_text:
+                adapt_cmd += ["--eval-ppl", eval_text, "--eval-tokens", str(args.eval_tokens), "--batch", "4", "--cmp-ref", ref_bin]
+            out_txt = run_cmd(adapt_cmd, env=ds4_env, capture=not args.skip_guardrail)
+            if args.skip_guardrail or not eval_text:
+                break
+            ev = parse_ppl_kl(out_txt)
+            guardrail_history.append({"attempt": attempt, "theta_cold": th_c, "cap_base": cb, "cap_per_tok": 1, "eval": ev})
+            final_eval = ev
+            if ev and ev["kl"] <= args.max_kl:
+                print(f"[hma_adapt] Guardrail PASSED: Prose PPL={ev['ppl']:.4f} top1={ev['top1_pct']:.2f}% KL={ev['kl']:.4f} <= {args.max_kl}", flush=True)
+                break
+            print(f"[hma_adapt] Guardrail backoff triggered (KL={ev['kl'] if ev else 'N/A'} > {args.max_kl}), relaxing policy...", flush=True)
+
+        total_s = time.perf_counter() - t0
+        summary = {"model": args.model, "arch": arch, "meta": meta, "fast_budget_mb": args.fast_budget_mb,
+                   "out_dir": args.out_dir, "total_wall_s": round(total_s, 1),
+                   "guardrail_history": guardrail_history, "final_eval": final_eval}
+        with open(os.path.join(args.out_dir, "hma_adapt_summary.json"), "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        print(f"[hma_adapt] COMPLETE in {total_s:.1f}s -> ready for `luce_server --profile luceds41-128g --hma-dir {args.out_dir}`", flush=True)
+        return
+
     if not routes_csv:
         routes_csv = os.path.join(args.out_dir, "routes_prose.csv")
         stats_json = os.path.join(args.out_dir, "prose_stats.json")

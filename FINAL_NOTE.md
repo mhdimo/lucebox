@@ -32,6 +32,16 @@ We built an end-to-end **Heterogeneous Model Adaptation (HMA)** pipeline (`--hma
 | **HMA Safest (`r06_f_final`, `L00..05` prot.)** | **`3.4m` / `54.8 MiB`** | **`1.886 / 1.622`** (`KL 0.120`) | `78.1% (50/64)**` / **`165.3 (1.45x)`** | **`85.9% (55/64)`** / **`134.0 (1.42x)`** | **`59.4% (19/32, +6.3%)`** / **`130.9 (1.39x)`** | **`106.8 (1.35x) / 72.9 (1.32x)`** | **`59.1 tok/s`** | **`5.42 (-62%) / 2.96 (-55%) ms`** | **`10%`** | **`3.51 MiB`** |
 | HMA Max-Speed (`r06_b`, `th_h=0.08` abl.) | `3.5m` / `79.7 MiB` | `2.051` (`KL 0.359`) | `70.3%` / `158.7` | `85.9%` / `139.7 (1.48x)` | `53.1%` / `138.3 (1.46x)` | **`116.0 (1.46x) / 75.0 (1.36x)`** | `59.1 tok/s` | **`3.51 (-76%) / 2.22 (-66%) ms`** | **`8%`** | `3.51 MiB` |
 
+- **Per-Layer GPU Timeline Breakdown (`LUCE_SPLIT_TIMELINE`, Qwen 3.8 `main` vs HMA `r06_f_final`, median across 10 steady-state steps):**
+
+| Layer Band (12 layers each) | `main` MTP: R9700 / **Strix (`mmid`)** / Xfer / **R9700 Idle** | **HMA MTP**: R9700 (`hot mmid`) / **Strix (`mmid`)** / Xfer / **R9700 Idle** | `main` AR: Strix (`mmid`) | **HMA AR**: Strix (`mmid`) |
+|---|---|---|---|---|
+| **`L00–L11`** | `4.66` / **`6.50` (`4.03`)** / `0.34` / **`2.52 ms`** | `5.25` (`1.76`) / **`1.39` (`1.39`, -66%)** / `0.34` / **`0.50 ms` (-80%)** | `3.91` (`1.72 ms`) | **`0.79` (`0.79 ms`, -54%)** |
+| **`L12–L23`** | `4.38` / **`5.99` (`3.56`)** / `0.36` / **`2.10 ms`** | `4.80` (`1.41`) / **`1.39` (`1.39`, -61%)** / `0.37` / **`0.58 ms` (-72%)** | `3.85` (`1.60 ms`) | **`0.73` (`0.73 ms`, -54%)** |
+| **`L24–L35`** | `4.36` / **`5.85` (`3.45`)** / `0.36` / **`1.97 ms`** | `4.74` (`1.34`) / **`1.39` (`1.39`, -60%)** / `0.37` / **`0.60 ms` (-70%)** | `3.83` (`1.59 ms`) | **`0.81` (`0.81 ms`, -49%)** |
+| **`L36–L47`** | `4.35` / **`5.73` (`3.35`)** / `0.34` / **`1.82 ms`** | `5.00` (`1.65`) / **`1.31` (`1.31`, -61%)** / `0.37` / **`0.51 ms` (-72%)** | `3.85` (`1.59 ms`) | **`0.67` (`0.67 ms`, -58%)** |
+
+*(On DeepSeek V4.1 Flash DSpark verify, R9700 idle dropped across every 10-layer band too: `L00–09: 0.90 -> 0.42 ms`, `L10–19: 2.59 -> 0.64 ms (-75%)`, `L20–29: 3.61 -> 1.44 ms (-60%)`, `L30–39: 2.73 -> 0.96 ms (-65%)`.)*
 - **Hardware-verified `rocprofv3` Strix Halo compute cut:** `-79.8%` (`6.20 -> 1.25 ms/tok` on `r05_b_dual_gentle`), confirming real slow-memory reduction beyond wall-clock timers.
 - **Cold TTFT (`4K / 16K`):** `2.13s / 7.83s` vs `2.10s / 7.57s` on `main` (no regression). Peak VRAM: `27.88 / 31.86 GiB` R9700, `72.98 / 128 GiB` Strix.
 - **Why `T=1` AR plateaus at `59.2 tok/s`:** `rocprofv3` showed R9700's dense non-MoE layers alone take `12.19 ms/tok` at `T=1` (Amdahl floor); MTP amortizes dense layers across `T=4..5` tokens, converting the slow-memory cut directly into `1.35x-1.62x` end-to-end throughput gains.
@@ -81,7 +91,7 @@ We built an end-to-end **Heterogeneous Model Adaptation (HMA)** pipeline (`--hma
 ## 4. Reproducible Commands & Tests
 
 ```bash
-# 1. Adapt any supported split MoE model (Qwen 3.8 or Mistral 5 Nano) to a target fast-GPU budget
+# 1. Adapt any supported split MoE model on main (Qwen 3.8, Mistral 5 Nano, or DeepSeek V4.1 Flash) to a target fast-GPU budget
 LUCE_HIP_NO_AUTO_UMA=1 python3 server/scripts/hma/hma_adapt.py \
   --model <model.gguf> \
   --fast-budget-mb <MB> \

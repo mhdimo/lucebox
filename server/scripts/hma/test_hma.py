@@ -117,6 +117,29 @@ class TestHmaTooling(unittest.TestCase):
         self.assertAlmostEqual(res["top1_pct"], 95.02, places=2)
         self.assertAlmostEqual(res["kl"], 0.012977, places=6)
 
+    def test_gguf_header_inspector_deepseek41(self):
+        with tempfile.TemporaryDirectory() as td:
+            gp = os.path.join(td, "mini_ds41.gguf")
+            def pack_str(s):
+                b = s.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+            kvs = [
+                ("general.architecture", 8, pack_str("deepseek41")),
+                ("deepseek41.num_hidden_layers", 4, struct.pack("<I", 40)),
+                ("deepseek41.n_routed_experts", 4, struct.pack("<I", 384)),
+                ("deepseek41.num_experts_per_tok", 4, struct.pack("<I", 6)),
+            ]
+            with open(gp, "wb") as f:
+                f.write(b"GGUF")
+                f.write(struct.pack("<IQQ", 3, 0, len(kvs)))
+                for k, vt, pay in kvs:
+                    f.write(pack_str(k)); f.write(struct.pack("<I", vt)); f.write(pay)
+            meta = hma_adapt.inspect_gguf(gp)
+            self.assertEqual(meta["arch"], "deepseek41")
+            self.assertEqual(meta["n_layer"], 40)
+            self.assertEqual(meta["n_expert"], 384)
+            self.assertEqual(meta["n_expert_used"], 6)
+
     def test_toy_two_walls_results_valid(self):
         res_path = os.path.join(HMA_DIR, "toy_model", "results.json")
         self.assertTrue(os.path.isfile(res_path))

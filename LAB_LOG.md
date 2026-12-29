@@ -4,7 +4,17 @@ Hardware: `lucebox10` (Lucebox Zero 495)
 - Target GPU (`hip:0`): AMD Radeon AI PRO R9700 (`gfx1201`), 32,624 MiB VRAM
 - Expert GPU (`hip:1`): AMD Ryzen AI MAX+ PRO 495 (`gfx1151`), 131,072 MiB unified VRAM (+ 61 GiB host RAM)
 - Baseline commit: `4c91581e` (`Luce-Org/lucebox` `main`)
-- Primary model: Mistral 5 Nano 95B-A7B (`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` + `MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`)
+- Primary model selection: Started by profiling all 3 split MoEs on `main` (Runs 00–02: Mistral 5 Nano, Qwen 3.8 Flash-Next, DeepSeek V4.1 Flash); selected **Qwen 3.8 Flash-Next** as primary model (largest slow-memory bottleneck: 39% R9700 idle, 21.4 GiB free R9700 VRAM), then generalized the same HMA approach to **Mistral 5 Nano** (Task 3) and **DeepSeek V4.1 Flash** (Run 07).
+
+### Chronological Experiment Index *(every hypothesis committed in git before its run)*
+1. **Runs 00–02 — 3-Model Baseline & `rocprofv3` Hardware Floor:** Mistral 5 Nano (`nemochonk`), Qwen 3.8 Flash-Next (`qwen4exp`), DeepSeek V4.1 Flash (`deepseek41`), plus `rocprofv3` `T=1` kernel deep-dive.
+2. **Task 4 — Toy Model of the Two Walls:** Analytical + empirical validation of Wall 1 (speculative union amplification), Wall 2 (OOD collapse), `renorm_beta=0`, and $O(1)$-VRAM shared-expert ridge.
+3. **Run 03 — Fair `main` Baselines on Qwen 3.8 (HIP Graphs ON):** Disjoint Prose/Coding/Math eval harness, 48-layer routing profile, and discovery of `main`'s 5× PCIe `combine_lanes` bug (`-22%` AR regression).
+4. **Run 04 — Lossless Non-Uniform HMA Runtime (`--hma-dir`):** Zero-scratch fused routing kernel (fixing `priv=2,320 B` `+6.48 ms/tok` ROCm stall) + local R9700 combine (`5.1×` less PCIe).
+5. **Run 05 — Dual-Chip HMA Routing Sweep + `rocprofv3` Trace:** `-74%` to `-85%` Strix `mmid` (`-79.8%` real `rocprofv3` Strix compute); exposed why weight adaptation is needed for MTP acceptance & quality.
+6. **Run 06 (Tasks 1 & 2 Complete) — Streaming $O(1)$-VRAM Weight Adaptation + Rank-Fair Cap:** Prose-only closed-form CV ridge folded in-place (`0%` serving overhead), `renorm_beta` negative ablation, and `+14.1%` HumanEval rank-fair fix (`184.7 tok/s`, `1.62×`).
+7. **Task 3 — Model-Agnostic CLI (`hma_adapt.py`) Blind Stress Tests:** Tight budgets on Qwen 3.8 (`10 GiB`, `8 GiB`) + 2nd split MoE (**Mistral 5 Nano @ 12 GiB**, `2.1 min`, `KL=0.013`).
+8. **Run 07 (Bonus 3rd Model) — DeepSeek V4.1 Flash (`LuceDS41-128G`):** Rank-fair no-renorm cap + 40/40 `Q8_0` shared-expert ridge overlay beating both `main` (`+29%` spec / `+50%` code) and `main --verify-expert-budget 6` (`4.0×` lower KL).
 
 ---
 
@@ -181,7 +191,7 @@ Built and validated `server/scripts/hma/toy_model/toy_two_walls.py` ($d=128$, $d
 | **HumanEval (64)** | Coding (`pass@1` real Python execution) | **89.06% (57/64)** | 114.3 tok/s |
 | **GSM8K (64)** | Math (exact numeric match) | **89.06% (57/64)** | 94.3 tok/s |
 | **MATH-500 (32)** | Competition Math (normalized exact match) | **53.12% (17/32)** | 94.5 tok/s |
-| **WikiText-2 `test` (2,048 tok)** | Held-out Prose (exact teacher-forced PPL, `B=4`) | **PPL 28.47** (`NLL 3.349`) | `21.8s` |
+| **WikiText-2 `test` (1,024 tok `B=4` / 512 `B=1`)** | Held-out Prose (exact teacher-forced PPL) | **PPL 1.854 / 1.658** *(see Run 04 `pos0` eval fix; initial Run 03 script printed 28.47 before fix)* | `~9s` |
 
 #### 3. Speed, TTFT, and GPU Timeline Across All `main` Baselines (HIP Graphs ON)
 | Config | Short Avg (Prose / Code / Math) | 4K / 16K Decode | 4K / 16K Cold TTFT | Splits | GPU Span | R9700 act (`mmid`) / idle | Strix act (**`mmid`**) | PCIe Xfer | Peak VRAM (R9700 / Strix) |

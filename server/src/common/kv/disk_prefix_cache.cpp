@@ -168,30 +168,37 @@ bool DiskPrefixCache::init() {
         return true;
     }
     holds_identity_ = true;
-    std::lock_guard<std::mutex> lock(disk_->mu_);
-    // Restore into the layout this identity used most recently; learn_layout
-    // confirms it against the live model before anything is written.
-    const DiskStore::DiskEntry * best = nullptr;
-    for (const auto & e : disk_->entries_) {
-        if (e.salt == identity_salt_ && (!best || e.last_used > best->last_used)) best = &e;
+    std::string meta_dir;
+    uint64_t meta_ts = 0;
+    {
+        std::lock_guard<std::mutex> lock(disk_->mu_);
+        // Restore into the layout this identity used most recently; learn_layout
+        // confirms it against the live model before anything is written.
+        const DiskStore::DiskEntry * best = nullptr;
+        for (const auto & e : disk_->entries_) {
+            if (e.salt == identity_salt_ && (!best || e.last_used > best->last_used)) best = &e;
+        }
+        if (best) {
+            layout_id_ = best->layout_id;
+            layout_known_ = true;
+            layout_from_disk_ = true;
+            layout_dir_ = config_.cache_dir + "/" + hex_string(layout_id_.data(), 16);
+            meta_dir = layout_dir_;
+            meta_ts = disk_->now();
+        }
+        std::fprintf(stderr,
+                     "[disk-cache] initialized dir=%s budget=%.1f GB (configured %.1f GB) "
+                     "ttl=%s files=%zu used=%.1f MB layout=%s\n",
+                     config_.cache_dir.c_str(),
+                     (double)disk_->effective_budget_ / (1024.0 * 1024.0 * 1024.0),
+                     (double)disk_->config_.budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                     disk_->config_.ttl_seconds
+                         ? (std::to_string(disk_->config_.ttl_seconds) + "s").c_str()
+                         : "never",
+                     disk_->entries_.size(), mib(disk_->total_bytes_),
+                     layout_known_ ? hex_string(layout_id_.data(), 16).c_str() : "pending");
     }
-    if (best) {
-        layout_id_ = best->layout_id;
-        layout_known_ = true;
-        layout_from_disk_ = true;
-        layout_dir_ = config_.cache_dir + "/" + hex_string(layout_id_.data(), 16);
-    }
-    std::fprintf(stderr,
-                 "[disk-cache] initialized dir=%s budget=%.1f GB (configured %.1f GB) "
-                 "ttl=%s files=%zu used=%.1f MB layout=%s\n",
-                 config_.cache_dir.c_str(),
-                 (double)disk_->effective_budget_ / (1024.0 * 1024.0 * 1024.0),
-                 (double)disk_->config_.budget_bytes / (1024.0 * 1024.0 * 1024.0),
-                 disk_->config_.ttl_seconds
-                     ? (std::to_string(disk_->config_.ttl_seconds) + "s").c_str()
-                     : "never",
-                 disk_->entries_.size(), mib(disk_->total_bytes_),
-                 layout_known_ ? hex_string(layout_id_.data(), 16).c_str() : "pending");
+    if (!meta_dir.empty()) write_layout_meta(meta_dir, meta_ts);
     return true;
 }
 
@@ -214,6 +221,108 @@ uint64_t DiskPrefixCache::budget_bytes() const { return disk_ ? disk_->budget_by
 size_t DiskPrefixCache::total_bytes() const { return disk_ ? disk_->total_bytes() : 0; }
 size_t DiskPrefixCache::entry_count() const { return disk_ ? disk_->entry_count() : 0; }
 DiskCacheStats DiskPrefixCache::stats() const { return disk_ ? disk_->stats() : DiskCacheStats{}; }
+
+static std::string json_escape(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void DiskPrefixCache::write_layout_meta(const std::string & layout_dir,
+                                        uint64_t updated_at) {
+    std::lock_guard<std::mutex> lock(meta_mu_);
+    if (!meta_set_ || layout_dir.empty()) return;
+    std::error_code ec;
+    fs::create_directories(layout_dir, ec);
+    const std::string tmp = layout_dir + "/meta.json.tmp";
+    const std::string dst = layout_dir + "/meta.json";
+    const std::string json =
+        "{\"model\":\"" + json_escape(meta_model_) +
+        "\",\"arch\":\"" + json_escape(meta_arch_) +
+        "\",\"kv_k\":\"" + json_escape(meta_kv_k_) +
+        "\",\"kv_v\":\"" + json_escape(meta_kv_v_) +
+        "\",\"updated_at\":" + std::to_string(updated_at) + "}\n";
+    FILE * f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = std::fwrite(json.data(), 1, json.size(), f) == json.size() &&
+                    std::fflush(f) == 0;
+    const bool closed = std::fclose(f) == 0;
+    if (ok && closed) {
+        std::error_code rec;
+        fs::rename(tmp, dst, rec);
+        if (rec) std::remove(tmp.c_str());
+    } else {
+        std::remove(tmp.c_str());
+    }
+}
+
+void DiskPrefixCache::set_layout_meta(std::string model_name, std::string arch,
+                                      std::string kv_k, std::string kv_v) {
+    {
+        std::lock_guard<std::mutex> lock(meta_mu_);
+        meta_model_ = std::move(model_name);
+        meta_arch_ = std::move(arch);
+        meta_kv_k_ = std::move(kv_k);
+        meta_kv_v_ = std::move(kv_v);
+        meta_set_ = true;
+    }
+    if (!disk_) return;
+    std::string dir;
+    uint64_t ts = 0;
+    {
+        std::lock_guard<std::mutex> lock(disk_->mu_);
+        if (!layout_known_) return;
+        dir = layout_dir_;
+        ts = disk_->now();
+    }
+    write_layout_meta(dir, ts);
+}
+
+std::vector<DiskEntryInfo> DiskPrefixCache::list_entries() const {
+    if (off()) return {};
+    std::array<uint8_t, 16> active{};
+    bool has_active = false;
+    {
+        std::lock_guard<std::mutex> lock(disk_->mu_);
+        if (layout_known_) {
+            active = layout_id_;
+            has_active = true;
+        }
+    }
+    return disk_->list_entries(has_active ? &active : nullptr);
+}
+
+DiskDeleteResult DiskPrefixCache::delete_entries(
+        const std::vector<std::string> & rel_paths, bool include_pinned) {
+    if (off() || rel_paths.empty()) return {};
+    return disk_->delete_paths(rel_paths, include_pinned);
+}
+
+DiskDeleteResult DiskPrefixCache::clear_disk(
+        const std::string & only_layout_hex, bool include_pinned) {
+    if (off()) return {};
+    return disk_->clear_all(only_layout_hex, include_pinned);
+}
 
 DiskPrefixCache::DiskMemorySummary DiskPrefixCache::memory_summary(size_t max_entries) const {
     DiskMemorySummary out;
@@ -314,21 +423,28 @@ std::array<uint8_t, 16> DiskPrefixCache::layout_of(ggml_context * ctx) const {
 
 void DiskPrefixCache::learn_layout_from(ggml_context * ctx) {
     const auto id = layout_of(ctx);
-    std::lock_guard<std::mutex> lock(disk_->mu_);
-    if (layout_known_ && !layout_from_disk_) return;  // verified from the live model
-    if (layout_from_disk_ && id != layout_id_) {
-        // The files stay indexed (budget/TTL) but are never restored.
-        std::fprintf(stderr, "[disk-cache] layout mismatch: disk=%s model=%s — switching\n",
-                     hex_string(layout_id_.data(), 16).c_str(), hex_string(id.data(), 16).c_str());
+    std::string meta_dir;
+    uint64_t meta_ts = 0;
+    {
+        std::lock_guard<std::mutex> lock(disk_->mu_);
+        if (layout_known_ && !layout_from_disk_) return;  // verified from the live model
+        if (layout_from_disk_ && id != layout_id_) {
+            // The files stay indexed (budget/TTL) but are never restored.
+            std::fprintf(stderr, "[disk-cache] layout mismatch: disk=%s model=%s — switching\n",
+                         hex_string(layout_id_.data(), 16).c_str(), hex_string(id.data(), 16).c_str());
+        }
+        layout_id_ = id;
+        layout_known_ = true;
+        layout_from_disk_ = false;
+        layout_dir_ = config_.cache_dir + "/" + hex_string(layout_id_.data(), 16);
+        std::error_code ec;
+        fs::create_directories(layout_dir_, ec);
+        std::fprintf(stderr, "[disk-cache] layout learned: %s\n",
+                     hex_string(layout_id_.data(), 16).c_str());
+        meta_dir = layout_dir_;
+        meta_ts = disk_->now();
     }
-    layout_id_ = id;
-    layout_known_ = true;
-    layout_from_disk_ = false;
-    layout_dir_ = config_.cache_dir + "/" + hex_string(layout_id_.data(), 16);
-    std::error_code ec;
-    fs::create_directories(layout_dir_, ec);
-    std::fprintf(stderr, "[disk-cache] layout learned: %s\n",
-                 hex_string(layout_id_.data(), 16).c_str());
+    write_layout_meta(meta_dir, meta_ts);
 }
 
 void DiskPrefixCache::learn_layout(Checkpoint checkpoint) {
@@ -427,6 +543,8 @@ OwnedSnapshot DiskPrefixCache::load(const std::vector<int32_t> & prompt_ids,
 
 bool DiskPrefixCache::adopt(OwnedSnapshot snap, Checkpoint checkpoint) {
     if (snap.empty()) return false;
+    std::string meta_dir;
+    uint64_t meta_ts = 0;
     {
         // The first hit after startup confirms the layout read from disk.
         const auto id = layout_of(snap.ctx());
@@ -442,9 +560,14 @@ bool DiskPrefixCache::adopt(OwnedSnapshot snap, Checkpoint checkpoint) {
                 layout_dir_ = config_.cache_dir + "/" + hex_string(layout_id_.data(), 16);
                 std::error_code ec;
                 fs::create_directories(layout_dir_, ec);
-                return false;
+                meta_dir = layout_dir_;
+                meta_ts = disk_->now();
             }
         }
+    }
+    if (!meta_dir.empty()) {
+        write_layout_meta(meta_dir, meta_ts);
+        return false;
     }
     if (!store_.adopt(checkpoint, snap)) {
         return false;  // `snap` still owns and frees the payload
@@ -694,6 +817,7 @@ bool DiskPrefixCache::save_async(OwnedSnapshot snap,
     entry.layout_id   = layout_id_;
     entry.token_count = (uint32_t)prompt_ids.size();
     entry.cur_pos     = (uint32_t)job->snap.cur_pos();
+    entry.created_at  = job->created_at;
     entry.last_used   = job->created_at;
     entry.salt        = identity_salt_;
     entry.payload_bytes = job->snap.bytes();

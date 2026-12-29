@@ -1259,6 +1259,43 @@ void PrefixCache::invalidate_inline_snap(int slot) {
     }
 }
 
+bool PrefixCache::invalidate_exact_slot(int slot) {
+    if (full_disabled_) return false;
+    bool removed = false;
+    for (int i = (int)full_entries_.size() - 1; i >= 0; --i) {
+        if (full_entries_[(size_t)i].entry.slot == slot) {
+            if (full_has_pending_evict_ &&
+                full_entries_[(size_t)i].hash == full_pending_evict_key_) {
+                full_has_pending_evict_ = false;
+            }
+            erase_full_entry(i);
+            removed = true;
+        }
+    }
+    return removed;
+}
+
+std::vector<int> PrefixCache::all_slots() const {
+    std::vector<int> out;
+    out.reserve(entries_.size() + full_entries_.size());
+    for (const auto & e : entries_) {
+        out.push_back(e.slot);
+    }
+    for (const auto & fe : full_entries_) {
+        out.push_back(fe.entry.slot);
+    }
+    return out;
+}
+
+size_t PrefixCache::slot_bytes(int slot) const {
+    const int idx = find_slot_entry(slot);
+    if (idx >= 0) return entries_[(size_t)idx].resident_bytes;
+    for (const auto & fe : full_entries_) {
+        if (fe.entry.slot == slot) return fe.entry.resident_bytes;
+    }
+    return 0;
+}
+
 int PrefixCache::pick_evict_victim(int skip_index) const {
     // Every slot can be held by captures in flight, with nothing committed yet.
     if (entries_.empty()) return -1;

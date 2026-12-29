@@ -298,6 +298,21 @@ void Inkling2SeqEngine::invalidate_live_slots() {
     }
 }
 
+bool Inkling2SeqEngine::clear_idle_slot(int slot) {
+    if (slot < 0 || slot >= n_slots_ || slots_.slot(slot).active()) return false;
+    flush_deferred_slot(slot);
+    SlotState & st = *slot_state_[(size_t) slot];
+    Inkling2Cache & sc = slot_caches_[(size_t) slot];
+    st.last_committed_tokens.clear();
+    st.live_dirty = false;
+    st.swa_valid_start = 0;
+    sc.tree.prefix_len = 0;
+    sc.tree.draft_pref_start = 0;
+    sc.cur_pos = 0;
+    sc.dspark_ctx_pos = 0;
+    return true;
+}
+
 uint64_t Inkling2SeqEngine::host_state_bytes() const {
     uint64_t total = transfer_.allocated_bytes();
     for (int i = 0; i < n_slots_; ++i) {

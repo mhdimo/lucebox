@@ -466,6 +466,13 @@ size_t DeepSeek4BatchEngine::offload_host_bytes() const {
     return total;
 }
 
+bool DeepSeek4BatchEngine::clear_idle_slot(int slot) {
+    if (slot < 0 || slot >= slot_count() || slots_.is_active(slot)) return false;
+    // Idle paged slots hold no live blocks; warm GPU prefix blocks are pinned
+    // per RAM checkpoint and freed via discard_prefix_store().
+    return true;
+}
+
 void DeepSeek4BatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int cap = max_context();

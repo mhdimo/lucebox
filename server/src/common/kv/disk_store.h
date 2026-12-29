@@ -153,6 +153,24 @@ struct DiskDrainResult {
     double   seconds = 0.0;
 };
 
+struct DiskEntryInfo {
+    std::string rel_path;     // "<layout_hex>/<hash_hex>.dkv"
+    std::string layout_id;    // 32-char lowercase hex
+    uint32_t    token_count = 0;
+    uint32_t    cur_pos     = 0;
+    uint64_t    bytes       = 0;
+    uint64_t    created_at  = 0;
+    uint64_t    last_used   = 0;
+    bool        pinned      = false;
+    bool        active_layout = false;
+};
+
+struct DiskDeleteResult {
+    size_t   deleted     = 0;
+    uint64_t freed_bytes = 0;
+    size_t   skipped     = 0;
+};
+
 // ─── DiskStore ──────────────────────────────────────────────────────────
 
 // The files of one cache directory, shared by every model of this process
@@ -197,6 +215,11 @@ public:
     size_t total_bytes() const;
     size_t entry_count() const;
     DiskCacheStats stats() const;
+    std::vector<DiskEntryInfo> list_entries(const std::array<uint8_t, 16> * active_layout) const;
+    DiskDeleteResult delete_paths(const std::vector<std::string> & rel_paths,
+                                  bool include_pinned = true);
+    DiskDeleteResult clear_all(const std::string & only_layout_hex = "",
+                               bool include_pinned = false);
 
     // A snapshot waiting for the writer. Shared with the index entry so a
     // lookup can copy it while the writer is busy with it.
@@ -223,6 +246,7 @@ public:
         uint32_t    cur_pos     = 0;
         uint64_t    payload_bytes = 0;
         uint64_t    file_size   = 0;
+        uint64_t    created_at  = 0;
         uint64_t    last_used   = 0;
         bool        pinned      = false;  // DISK_CACHE_PINNED_BIT
         std::shared_ptr<PendingWrite> pending;  // non-null until on disk

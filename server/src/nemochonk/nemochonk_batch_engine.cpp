@@ -85,6 +85,14 @@ void NemochonkBatchEngine::invalidate_live_slots() {
     }
 }
 
+bool NemochonkBatchEngine::clear_idle_slot(int slot) {
+    const int active_slots = cache1_ready_ ? slot_count_ : 1;
+    if (slot < 0 || slot >= active_slots || slots_[slot].occupied) return false;
+    flush_deferred_slot(slot);
+    reset_recurrent_only(slot);
+    return true;
+}
+
 uint64_t NemochonkBatchEngine::host_state_bytes() const {
     uint64_t total = transfer_.allocated_bytes();
     for (int i = 0; i < slot_count_; ++i) {

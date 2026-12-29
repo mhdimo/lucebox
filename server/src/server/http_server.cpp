@@ -1170,7 +1170,9 @@ static const std::vector<std::string> kApiEndpoints = {
     "GET /status",
     "GET /status/events",
     "GET /status/json",
+    "GET /v1/cache/entries",
     "GET /v1/models",
+    "POST /v1/cache/clear",
     "POST /v1/chat/completions",
     "POST /v1/messages",
     "POST /v1/messages/count_tokens",
@@ -2199,6 +2201,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     // different model, max_ctx, or chat_template (gemma4 ↔ qwen3.6, etc.).
     if (!disk_cache_.disabled()) {
         disk_cache_.set_identity_salt(compute_disk_cache_salt(config));
+        disk_cache_.set_layout_meta(
+            config.model_name, config.arch, config.kv_cache_k, config.kv_cache_v);
     }
     disk_cache_.init();
     // Report the effective state after initialization failure or a directory
@@ -2534,6 +2538,7 @@ void HttpServer::shutdown() {
     }
     engine_.stop_serving();
     cancel_queued_residency_ops();
+    cancel_queued_cache_ops();
     if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
 
     // Close SSE client connections.
@@ -2810,6 +2815,7 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
     // The serving thread is gone: residency operations still queued never run.
     cancel_queued_residency_ops();
+    cancel_queued_cache_ops();
 
     // Every handler borrows a model context. Do not destroy those contexts
     // after an arbitrary grace period. Reads poll stopping_; workers have
@@ -3028,6 +3034,25 @@ void HttpServer::handle_client(SocketHandle fd) {
         } else {
             send_error(fd, 404, "no shared prefix " + id);
         }
+        socket_close(fd);
+        return;
+    }
+
+    if (hr.method == "GET" && hr.path == "/v1/cache/entries") {
+        json models_arr = json::array();
+        models_arr.push_back(cache_entries_json());
+        for (const auto & routed : models_) {
+            if (routed.server == this) continue;
+            models_arr.push_back(routed.server->cache_entries_json());
+        }
+        send_response(fd, 200, "application/json",
+                      wire_json(json{{"object", "cache_entries"},
+                                     {"models", std::move(models_arr)}}) + "\n");
+        socket_close(fd);
+        return;
+    }
+    if (hr.method == "POST" && hr.path == "/v1/cache/clear") {
+        handle_cache_clear_request(fd, hr.body);
         socket_close(fd);
         return;
     }
@@ -7963,13 +7988,16 @@ void HttpServer::publish_memory_report() {
             : snap.slot >= prefix_slots ? "prefill_cache"
             : prefix_cache_.agent_turn(snap.slot) ? "agent_turn"
             : "prefix";
+        const bool is_prefix_slot = (snap.slot >= 0 && snap.slot < prefix_slots);
         // Host-side copies are system RAM wherever the buffer lives.
         (snap.host ? host_bytes : device_bytes) += snap.bytes;
         host_bytes += snap.host_copy_bytes;
         json entry = {{"slot", snap.slot}, {"kind", kind},
                       {"tokens", snap.tokens},
                       {"bytes", snap.bytes + snap.host_copy_bytes},
-                      {"location", snap.host ? "host" : "device"}};
+                      {"location", snap.host ? "host" : "device"},
+                      {"state_only", is_prefix_slot ? prefix_cache_.state_only(snap.slot) : false},
+                      {"pinned", is_prefix_slot ? prefix_cache_.pinned(snap.slot) : false}};
         if (snap.live_slot >= 0) {
             entry["live_slot"] = snap.live_slot;
         }
@@ -8045,6 +8073,209 @@ json HttpServer::memory_json() const {
         };
     }
     return out;
+}
+
+json HttpServer::cache_entries_json() const {
+    json gpu_slots = json::array();
+    json ram_snapshots = json::array();
+    {
+        std::lock_guard<std::mutex> lock(memory_report_mu_);
+        if (memory_report_.is_object()) {
+            const auto cache_it = memory_report_.find("cache");
+            if (cache_it != memory_report_.end() && cache_it->is_object()) {
+                const auto slots_it = cache_it->find("slots");
+                if (slots_it != cache_it->end() && slots_it->is_array() && !slots_it->empty()) {
+                    gpu_slots = *slots_it;
+                } else if (cache_it->contains("capacity_tokens") &&
+                           (*cache_it)["capacity_tokens"].is_number()) {
+                    const json live_tokens = cache_it->value("live_tokens", json(nullptr));
+                    gpu_slots.push_back({
+                        {"slot", 0},
+                        {"busy", false},
+                        {"tokens", live_tokens.is_null() ? json(0) : live_tokens},
+                        {"capacity_tokens", (*cache_it)["capacity_tokens"]},
+                        {"location", cache_it->value("location", "device")},
+                    });
+                }
+            }
+            const auto snaps_it = memory_report_.find("snapshots");
+            if (snaps_it != memory_report_.end() && snaps_it->is_object()) {
+                const auto slots_it = snaps_it->find("slots");
+                if (slots_it != snaps_it->end() && slots_it->is_array()) {
+                    ram_snapshots = *slots_it;
+                }
+            }
+        }
+    }
+
+    json disk_entries = json::array();
+    if (!disk_cache_.disabled()) {
+        for (const auto & e : disk_cache_.list_entries()) {
+            disk_entries.push_back({
+                {"rel_path", e.rel_path},
+                {"layout_id", e.layout_id},
+                {"token_count", e.token_count},
+                {"cur_pos", e.cur_pos},
+                {"bytes", e.bytes},
+                {"created_at", e.created_at},
+                {"last_used", e.last_used},
+                {"pinned", e.pinned},
+                {"active_layout", e.active_layout},
+            });
+        }
+    }
+
+    return {
+        {"model", config_.model_name},
+        {"gpu_slots", std::move(gpu_slots)},
+        {"ram_snapshots", std::move(ram_snapshots)},
+        {"disk_enabled", kv_cache_.disk_enabled_for_serving()},
+        {"disk_dir", disk_cache_.cache_dir()},
+        {"disk_layout", disk_cache_.layout_name()},
+        {"disk_budget_bytes", disk_cache_.budget_bytes()},
+        {"disk_ttl_hours", config_.disk_cache_ttl_hours},
+        {"disk_entries", std::move(disk_entries)},
+    };
+}
+
+void HttpServer::handle_cache_clear_request(SocketHandle fd, const std::string & body) {
+    const json parsed = json::parse(
+        body.empty() ? std::string("{}") : body, nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        send_error(fd, 400, "expected a JSON object");
+        return;
+    }
+
+    HttpServer * target = this;
+    if (parsed.contains("model")) {
+        if (!parsed["model"].is_string()) {
+            send_error(fd, 400, "\"model\" must be a string");
+            return;
+        }
+        const std::string model_name = parsed["model"].get<std::string>();
+        if (!model_name.empty() && model_name != config_.model_name) {
+            target = nullptr;
+            for (const auto & routed : models_) {
+                if (routed.server->config_.model_name == model_name) {
+                    target = routed.server;
+                    break;
+                }
+            }
+            if (!target) {
+                send_error(fd, 404, "model not found: " + model_name);
+                return;
+            }
+        }
+    }
+
+    auto read_int_array = [&](const char * key, std::vector<int> & out) -> bool {
+        if (!parsed.contains(key)) return true;
+        const auto & arr = parsed[key];
+        if (!arr.is_array()) {
+            send_error(fd, 400, std::string("\"") + key + "\" must be an array of integers");
+            return false;
+        }
+        for (const auto & el : arr) {
+            if (!el.is_number_integer()) {
+                send_error(fd, 400, std::string("\"") + key + "\" must contain only integers");
+                return false;
+            }
+            out.push_back(el.get<int>());
+        }
+        return true;
+    };
+    auto read_string_array = [&](const char * key, std::vector<std::string> & out) -> bool {
+        if (!parsed.contains(key)) return true;
+        const auto & arr = parsed[key];
+        if (!arr.is_array()) {
+            send_error(fd, 400, std::string("\"") + key + "\" must be an array of strings");
+            return false;
+        }
+        for (const auto & el : arr) {
+            if (!el.is_string()) {
+                send_error(fd, 400, std::string("\"") + key + "\" must contain only strings");
+                return false;
+            }
+            out.push_back(el.get<std::string>());
+        }
+        return true;
+    };
+    auto read_bool = [&](const char * key, bool & out) -> bool {
+        if (!parsed.contains(key)) return true;
+        if (!parsed[key].is_boolean()) {
+            send_error(fd, 400, std::string("\"") + key + "\" must be a boolean");
+            return false;
+        }
+        out = parsed[key].get<bool>();
+        return true;
+    };
+
+    CacheClearRequest clear_req;
+    std::vector<std::string> disk_paths;
+    bool clear_disk = false;
+    std::string clear_disk_layout;
+    if (!read_int_array("gpu_slots", clear_req.gpu_slots) ||
+        !read_int_array("ram_slots", clear_req.ram_slots) ||
+        !read_string_array("disk_paths", disk_paths) ||
+        !read_bool("clear_idle_gpu", clear_req.clear_idle_gpu) ||
+        !read_bool("clear_ram", clear_req.clear_ram) ||
+        !read_bool("clear_disk", clear_disk) ||
+        !read_bool("include_pinned", clear_req.include_pinned)) {
+        return;
+    }
+    if (parsed.contains("clear_disk_layout")) {
+        if (!parsed["clear_disk_layout"].is_string()) {
+            send_error(fd, 400, "\"clear_disk_layout\" must be a string");
+            return;
+        }
+        clear_disk_layout = parsed["clear_disk_layout"].get<std::string>();
+    }
+
+    const bool want_runtime =
+        clear_req.clear_idle_gpu || clear_req.clear_ram ||
+        !clear_req.gpu_slots.empty() || !clear_req.ram_slots.empty();
+    const bool want_disk =
+        clear_disk || !clear_disk_layout.empty() || !disk_paths.empty();
+
+    CacheClearResult runtime_res;
+    if (want_runtime && !target->run_cache_clear_op(clear_req, runtime_res)) {
+        send_error(fd, 409, "cache clear timed out while model was busy");
+        return;
+    }
+
+    uint64_t disk_deleted = 0;
+    uint64_t disk_freed_bytes = 0;
+    uint64_t disk_skipped = 0;
+    if (want_disk && !target->disk_cache_.disabled()) {
+        if (!disk_paths.empty()) {
+            const DiskDeleteResult dr =
+                target->disk_cache_.delete_entries(disk_paths, clear_req.include_pinned);
+            disk_deleted += dr.deleted;
+            disk_freed_bytes += dr.freed_bytes;
+            disk_skipped += dr.skipped;
+        }
+        if (clear_disk || !clear_disk_layout.empty()) {
+            const DiskDeleteResult dr =
+                target->disk_cache_.clear_disk(clear_disk_layout, clear_req.include_pinned);
+            disk_deleted += dr.deleted;
+            disk_freed_bytes += dr.freed_bytes;
+            disk_skipped += dr.skipped;
+        }
+    }
+
+    json out = {
+        {"ok", true},
+        {"model", target->config_.model_name},
+        {"gpu_cleared", std::move(runtime_res.gpu_cleared)},
+        {"gpu_skipped_busy", std::move(runtime_res.gpu_skipped_busy)},
+        {"ram_freed", std::move(runtime_res.ram_freed)},
+        {"ram_skipped", std::move(runtime_res.ram_skipped)},
+        {"ram_freed_bytes", runtime_res.ram_freed_bytes},
+        {"disk_deleted", disk_deleted},
+        {"disk_freed_bytes", disk_freed_bytes},
+        {"disk_skipped", disk_skipped},
+    };
+    send_response(fd, 200, "application/json", wire_json(out) + "\n");
 }
 
 bool HttpServer::think_tags_are_tokens() const {
@@ -9226,18 +9457,125 @@ void HttpServer::enqueue(ServerJob * job) {
 
 bool HttpServer::has_pending_jobs() {
     std::lock_guard<std::mutex> lock(queue_mu_);
-    return queue_head_ != nullptr || residency_head_ != nullptr;
+    return queue_head_ != nullptr || residency_head_ != nullptr || cache_op_head_ != nullptr;
+}
+
+void HttpServer::unlink_cache_op_locked(CacheClearOp ** link) {
+    CacheClearOp * op = *link;
+    *link = op->next;
+    op->next = nullptr;
+    if (cache_op_tail_ == op) {
+        cache_op_tail_ = nullptr;
+        for (CacheClearOp * q = cache_op_head_; q; q = q->next) cache_op_tail_ = q;
+    }
+}
+
+void HttpServer::cancel_queued_cache_ops() {
+    { std::lock_guard<std::mutex> lk(queue_mu_); }
+    cache_op_cv_.notify_all();
+}
+
+bool HttpServer::run_cache_clear_op(const CacheClearRequest & req,
+                                    CacheClearResult & out,
+                                    int timeout_ms) {
+    CacheClearOp op;
+    op.req = req;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lk(queue_mu_);
+    if (stopping_.load()) return false;
+    op.next = nullptr;
+    if (cache_op_tail_) cache_op_tail_->next = &op;
+    else cache_op_head_ = &op;
+    cache_op_tail_ = &op;
+    queue_cv_.notify_all();
+    cache_op_cv_.wait_until(lk, deadline, [&] {
+        return op.done || (stopping_.load() && !op.running);
+    });
+    if (!op.done && !op.running) {
+        for (CacheClearOp ** p = &cache_op_head_; *p; p = &(*p)->next) {
+            if (*p == &op) {
+                unlink_cache_op_locked(p);
+                break;
+            }
+        }
+        return false;
+    }
+    if (!op.done) {
+        // Execution already started on the serving thread; wait for it to
+        // finish before stack-owned `op` goes out of scope.
+        cache_op_cv_.wait(lk, [&] { return op.done; });
+    }
+    out = std::move(op.result);
+    return true;
+}
+
+void HttpServer::service_cache_ops(BatchEngine * engine) {
+    while (true) {
+        CacheClearOp * op = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            op = cache_op_head_;
+            if (!op) return;
+            unlink_cache_op_locked(&cache_op_head_);
+            op->running = true;
+        }
+        CacheClearResult res;
+        std::unordered_set<int> seen_gpu;
+        if (op->req.clear_idle_gpu && engine) {
+            for (int s = 0; s < engine->slot_count(); ++s) {
+                if (!seen_gpu.insert(s).second) continue;
+                if (engine->clear_idle_slot(s)) {
+                    res.gpu_cleared.push_back(s);
+                } else {
+                    res.gpu_skipped_busy.push_back(s);
+                }
+            }
+        }
+        for (int s : op->req.gpu_slots) {
+            if (!seen_gpu.insert(s).second) continue;
+            if (engine && engine->clear_idle_slot(s)) {
+                res.gpu_cleared.push_back(s);
+            } else {
+                res.gpu_skipped_busy.push_back(s);
+            }
+        }
+        if (op->req.clear_ram) {
+            kv_cache_.clear_all_ram(
+                op->req.include_pinned,
+                &res.ram_freed, &res.ram_skipped, &res.ram_freed_bytes);
+        } else if (!op->req.ram_slots.empty()) {
+            std::unordered_set<int> seen_ram;
+            for (int s : op->req.ram_slots) {
+                if (!seen_ram.insert(s).second) continue;
+                uint64_t freed_bytes = 0;
+                if (kv_cache_.free_ram_slot(s, op->req.include_pinned, &freed_bytes)) {
+                    res.ram_freed.push_back(s);
+                    res.ram_freed_bytes += freed_bytes;
+                } else {
+                    res.ram_skipped.push_back(s);
+                }
+            }
+        }
+        publish_memory_report();
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            op->result = std::move(res);
+            op->done = true;
+        }
+        cache_op_cv_.notify_all();
+    }
 }
 
 // The only dequeue that runs residency operations (residency.cpp) and brings a
 // released model back: the serving loops call it once nothing runs. The
 // polling dequeues below admit nothing while an operation is queued or the
 // model is released, so running requests finish first.
-ServerJob * HttpServer::dequeue() {
+ServerJob * HttpServer::dequeue(BatchEngine * engine) {
     std::unique_lock<std::mutex> lk(queue_mu_);
     while (true) {
         // Use timed wait so the worker periodically wakes to send SSE heartbeats.
-        while (!queue_head_ && !residency_head_ && !stopping_.load()) {
+        while (!queue_head_ && !residency_head_ && !cache_op_head_ && !stopping_.load()) {
             if (queue_cv_.wait_for(lk, std::chrono::seconds(30)) == std::cv_status::timeout) {
                 // Send SSE heartbeat (comment line) to detect disconnected clients.
                 lk.unlock();
@@ -9247,6 +9585,7 @@ ServerJob * HttpServer::dequeue() {
         }
         if (stopping_.load()) {
             residency_cv_.notify_all();   // queued operations give up
+            cache_op_cv_.notify_all();
             if (!queue_head_) return nullptr;
             if (residency_released_.load(std::memory_order_acquire)) {
                 // Nothing to run it on: answer it instead of loading the model to stop.
@@ -9259,6 +9598,11 @@ ServerJob * HttpServer::dequeue() {
         } else if (residency_head_) {
             lk.unlock();
             service_residency_ops();
+            lk.lock();
+            continue;
+        } else if (cache_op_head_) {
+            lk.unlock();
+            service_cache_ops(engine);
             lk.lock();
             continue;
         }
@@ -9420,10 +9764,11 @@ int HttpServer::queued_shared_prefix(const std::vector<int32_t> & prompt) {
 ServerJob * HttpServer::dequeue_for(
         std::chrono::steady_clock::duration timeout) {
     std::unique_lock<std::mutex> lk(queue_mu_);
-    if (!queue_head_ && !residency_head_ && !stopping_.load() &&
+    if (!queue_head_ && !residency_head_ && !cache_op_head_ && !stopping_.load() &&
         timeout > std::chrono::steady_clock::duration::zero()) {
         queue_cv_.wait_for(lk, timeout, [&] {
-            return queue_head_ != nullptr || residency_head_ != nullptr || stopping_.load();
+            return queue_head_ != nullptr || residency_head_ != nullptr ||
+                   cache_op_head_ != nullptr || stopping_.load();
         });
     }
     if (residency_blocks_admission_locked()) return nullptr;

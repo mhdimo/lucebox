@@ -355,6 +355,15 @@ public:
     // Free the state-only backups whose deeper snapshot left RAM.
     void free_orphaned_state_backups();
 
+    // Free a single RAM slot without writing it back to disk.
+    bool free_ram_slot(int slot, bool include_pinned, uint64_t * freed_bytes_out = nullptr);
+    // Free all committed RAM slots (and occupied non-staging backend slots)
+    // without writing them back to disk.
+    void clear_all_ram(bool include_pinned,
+                       std::vector<int> * freed_slots_out = nullptr,
+                       std::vector<int> * skipped_slots_out = nullptr,
+                       uint64_t * freed_bytes_out = nullptr);
+
     // Graceful shutdown: write out every entry worth keeping, most recently
     // used first, while `limit_s` (counted from `started`) lasts; < 0: no
     // limit. Waits for the writer within the same limit.

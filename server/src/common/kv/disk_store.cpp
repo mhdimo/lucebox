@@ -17,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <system_error>
 #include <thread>
 
@@ -720,6 +721,7 @@ void DiskStore::scan_all() {
             entry.pinned      = (hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
             entry.payload_bytes = hdr.payload_bytes;
             entry.file_size   = size;
+            entry.created_at  = hdr.created_at;
             std::memcpy(entry.salt.data(), hdr.identity_salt, 16);
             total_bytes_ += entry.file_size;
             entries_.push_back(std::move(entry));
@@ -774,6 +776,7 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
             if (e.pending || local_locked(e)) continue;
             e.last_used = file.hdr.last_used & ~DISK_CACHE_PINNED_BIT;
             e.pinned = (file.hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
+            e.created_at = file.hdr.created_at;
             e.payload_bytes = file.hdr.payload_bytes;
             if (e.file_size != file.size) {
                 total_bytes_ = total_bytes_ - std::min<size_t>(total_bytes_, e.file_size) + file.size;
@@ -796,6 +799,7 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
         entry.pinned      = (file.hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
         entry.payload_bytes = file.hdr.payload_bytes;
         entry.file_size   = file.size;
+        entry.created_at  = file.hdr.created_at;
         total_bytes_ += entry.file_size;
         entries_.push_back(std::move(entry));
         ++added;
@@ -955,6 +959,109 @@ DiskCacheStats DiskStore::stats() const {
     out.pending_files = 0;
     for (const auto & e : entries_) out.pending_files += e.pending ? 1 : 0;
     return out;
+}
+
+static std::string entry_rel_path(const DiskStore::DiskEntry & e) {
+    return hex_string(e.layout_id.data(), 16) + "/" +
+           hex_string(e.token_hash.data(), 16) + ".dkv";
+}
+
+std::vector<DiskEntryInfo> DiskStore::list_entries(
+        const std::array<uint8_t, 16> * active_layout) const {
+    std::vector<DiskEntryInfo> out;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        out.reserve(entries_.size());
+        for (const auto & e : entries_) {
+            DiskEntryInfo info;
+            info.layout_id = hex_string(e.layout_id.data(), 16);
+            info.rel_path = info.layout_id + "/" + hex_string(e.token_hash.data(), 16) + ".dkv";
+            info.token_count = e.token_count;
+            info.cur_pos = e.cur_pos;
+            info.bytes = e.file_size > 0 ? e.file_size : e.payload_bytes;
+            info.created_at = e.created_at > 0 ? e.created_at : e.last_used;
+            info.last_used = e.last_used;
+            info.pinned = e.pinned;
+            info.active_layout = active_layout && e.layout_id == *active_layout;
+            out.push_back(std::move(info));
+        }
+    }
+    std::stable_sort(out.begin(), out.end(),
+        [](const DiskEntryInfo & a, const DiskEntryInfo & b) {
+            if (a.last_used != b.last_used) return a.last_used > b.last_used;
+            return a.rel_path < b.rel_path;
+        });
+    return out;
+}
+
+DiskDeleteResult DiskStore::delete_paths(const std::vector<std::string> & rel_paths,
+                                         bool include_pinned) {
+    DiskDeleteResult res;
+    if (rel_paths.empty()) return res;
+    const std::set<std::string> wanted(rel_paths.begin(), rel_paths.end());
+    // Preserve open()/writer_loop() lock ordering: lock_index() before mu_.
+    const bool index_locked = lock_index();
+    struct IndexUnlock {
+        DiskStore * self;
+        bool locked;
+        ~IndexUnlock() { if (locked) self->unlock_index(); }
+    } index_guard{this, index_locked};
+    std::lock_guard<std::mutex> lock(mu_);
+    for (size_t i = entries_.size(); i-- > 0;) {
+        DiskEntry & e = entries_[i];
+        if (wanted.count(entry_rel_path(e)) == 0) continue;
+        if (e.pinned && !include_pinned) {
+            ++res.skipped;
+            continue;
+        }
+        if (e.id == writing_id_) {
+            ++res.skipped;
+            continue;
+        }
+        if (e.pinned && include_pinned) {
+            set_pinned_locked(e, false);
+        }
+        const uint64_t bytes = e.file_size > 0 ? e.file_size : e.payload_bytes;
+        remove_entry(i, "user-clear");
+        ++res.deleted;
+        res.freed_bytes += bytes;
+    }
+    return res;
+}
+
+DiskDeleteResult DiskStore::clear_all(const std::string & only_layout_hex,
+                                      bool include_pinned) {
+    DiskDeleteResult res;
+    // Preserve open()/writer_loop() lock ordering: lock_index() before mu_.
+    const bool index_locked = lock_index();
+    struct IndexUnlock {
+        DiskStore * self;
+        bool locked;
+        ~IndexUnlock() { if (locked) self->unlock_index(); }
+    } index_guard{this, index_locked};
+    std::lock_guard<std::mutex> lock(mu_);
+    for (size_t i = entries_.size(); i-- > 0;) {
+        DiskEntry & e = entries_[i];
+        if (!only_layout_hex.empty() && hex_string(e.layout_id.data(), 16) != only_layout_hex) {
+            continue;
+        }
+        if (e.pinned && !include_pinned) {
+            ++res.skipped;
+            continue;
+        }
+        if (e.id == writing_id_) {
+            ++res.skipped;
+            continue;
+        }
+        if (e.pinned && include_pinned) {
+            set_pinned_locked(e, false);
+        }
+        const uint64_t bytes = e.file_size > 0 ? e.file_size : e.payload_bytes;
+        remove_entry(i, "user-clear");
+        ++res.deleted;
+        res.freed_bytes += bytes;
+    }
+    return res;
 }
 
 bool DiskStore::make_room_locked(uint64_t incoming, bool local_only, uint64_t keep) {

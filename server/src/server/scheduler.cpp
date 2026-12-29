@@ -228,6 +228,7 @@ public:
     void run() {
         while (true) {
             reap_disconnected_waiters();
+            server_.service_cache_ops(&engine_);
             admit_phase();
             if (server_.stopping_.load()) break;
 
@@ -1172,6 +1173,7 @@ private:
                 cand.job = server_.dequeue_for(
                     std::chrono::milliseconds(
                         server_.config_.shared_prefix_warm_grace_ms));
+                if (!cand.job) server_.service_cache_ops(&engine_);
             }
             while (can_warm && !cand.job && !server_.stopping_.load() &&
                    server_.kv_cache_.warm_pending() &&
@@ -1184,8 +1186,9 @@ private:
             }
             if (!cand.job) {
                 cand.job = !server_.kv_cache_.reads_to_reap()
-                    ? server_.dequeue()
+                    ? server_.dequeue(&engine_)
                     : server_.dequeue_for(std::chrono::milliseconds(5));
+                if (!cand.job) server_.service_cache_ops(&engine_);
             }
             if (cand.job) cand.source = JobSource::FreshWokeFromIdle;
             return cand;
@@ -1194,6 +1197,7 @@ private:
         if (live_slots_ == 0 && drains_.empty()) {
             // Disk reads or PFlash compression may still be in flight.
             cand.job = server_.dequeue_for(std::chrono::milliseconds(2));
+            if (!cand.job) server_.service_cache_ops(&engine_);
             if (!cand.job && pflash_busy()) {
                 std::unique_lock<std::mutex> lk(pflash_stage_.mu);
                 pflash_stage_.done_cv.wait_for(lk, std::chrono::milliseconds(2), [this] {
@@ -1209,6 +1213,7 @@ private:
         if (idle_admission_deadline > now) {
             cand.job = server_.dequeue_for(idle_admission_deadline - now);
             if (!cand.job) {
+                server_.service_cache_ops(&engine_);
                 idle_admission_deadline = {};
             } else {
                 cand.source = JobSource::FreshQueue;

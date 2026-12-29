@@ -661,6 +661,7 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_paged_cache.cpp
     src/deepseek4/deepseek4_batch_engine.cpp
     src/deepseek4/deepseek4_backend.cpp
+    src/deepseek4/deepseek4_hma.cpp
     src/deepseek4/deepseek4_layer_split_adapter.cpp
     src/deepseek4/deepseek4_target_shard_ipc_daemon.cpp
     src/deepseek4/deepseek4_dspark.cpp
@@ -2272,6 +2273,11 @@ if(LUCE_TESTS)
         add_executable(hma_nemochonk_tool tools/hma_nemochonk_tool.cpp)
         target_include_directories(hma_nemochonk_tool PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
         target_link_libraries(hma_nemochonk_tool PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/hma_deepseek4_tool.cpp")
+        add_executable(hma_deepseek4_tool tools/hma_deepseek4_tool.cpp)
+        target_include_directories(hma_deepseek4_tool PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+        target_link_libraries(hma_deepseek4_tool PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_inkling2_ops.cpp")
         add_executable(test_inkling2_ops test/unit/test_inkling2_ops.cpp)

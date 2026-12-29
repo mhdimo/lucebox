@@ -535,7 +535,8 @@ static bool ds4_build_fused_verify_graph(
         Ds4EngramAsync * engram_upload = nullptr,
         // Pinned staging for the expert LUT uploads; nullptr copies them one
         // blocking set at a time.
-        PinnedStage * lut_stage = nullptr) {
+        PinnedStage * lut_stage = nullptr,
+        bool hma_capture_enable = false) {
     const bool report_build_timing =
         ds4_env_flag("LUCE_DS4_VERIFY_BUILD_TIMING");
     const auto build_t0 = Ds4TimingClock::now();
@@ -1753,7 +1754,19 @@ static bool ds4_build_fused_verify_graph(
             inputs.router_nodes = router_nodes;
             inputs.spec_root_mask = 0;
             inputs.spec_budget = 0;
-            if (lane_q >= 2 && lane_q <= 64 && w.verify_expert_budget > 0) {
+            inputs.hma_theta_cold = 0.0f;
+            inputs.hma_cap_base = 0;
+            inputs.hma_cap_per_tok = 0;
+            inputs.hma_capture_enable = false;
+            inputs.hma_sh_gu = nullptr;
+            inputs.hma_dropped_out = nullptr;
+            if (w.hma_enabled && lane_q >= 1 && lane_q <= 64 &&
+                il < (int) w.hma_theta_cold.size()) {
+                inputs.hma_theta_cold  = w.hma_theta_cold[(size_t) il] * w.expert_weight_scale;
+                inputs.hma_cap_base    = w.hma_cap_base[(size_t) il];
+                inputs.hma_cap_per_tok = w.hma_cap_per_tok[(size_t) il];
+                inputs.hma_capture_enable = hma_capture_enable;
+            } else if (lane_q >= 2 && lane_q <= 64 && w.verify_expert_budget > 0) {
                 const bool is_capture_layer =
                     std::find(capture_ids.begin(), capture_ids.end(), il) != capture_ids.end();
                 if (!is_capture_layer) {
@@ -1918,6 +1931,24 @@ static bool ds4_build_fused_verify_graph(
                     return false;
                 }
                 ffn_out = inputs.output;
+                if (hma_capture_enable) {
+                    if ((int) ex.hma_sh_gu.size() < w.n_layer) {
+                        ex.hma_sh_gu.assign((size_t) w.n_layer, nullptr);
+                        ex.hma_dropped_out.assign((size_t) w.n_layer, nullptr);
+                    }
+                    if (inputs.hma_sh_gu) {
+                        ggml_set_output(inputs.hma_sh_gu);
+                        ggml_build_forward_expand(gf, inputs.hma_sh_gu);
+                        inputs.hot_nodes.push_back(inputs.hma_sh_gu);
+                        ex.hma_sh_gu[(size_t) il] = inputs.hma_sh_gu;
+                    }
+                    if (inputs.hma_dropped_out) {
+                        ggml_set_output(inputs.hma_dropped_out);
+                        ggml_build_forward_expand(gf, inputs.hma_dropped_out);
+                        inputs.cold_nodes.push_back(inputs.hma_dropped_out);
+                        ex.hma_dropped_out[(size_t) il] = inputs.hma_dropped_out;
+                    }
+                }
                 if (inputs.external_join && inputs.peer_raw && inputs.main_output) {
                     hyb_ex_inputs = &inputs;
                 }
@@ -2541,6 +2572,8 @@ static int ds4_try_fused_verify_step(
     const bool vocab_split = vocab_split_env && hybrid && hooks->prefer_argmax_only && hooks->argmax_out &&
                              cache.cluster_rt && cache.cluster_rt->size() == 2 && !dense_split;
     key.push_back(vocab_split ? 1 : 0);
+    const bool hma_capture_req = (hooks && hooks->hma_adapt_capture != nullptr);
+    key.push_back(hma_capture_req ? 1 : 0);
     const int n_lanes = ds4_fused_attention_lanes(w, q);
     const int attn_lane_q = q / n_lanes;
     // Per layer: the fewest padded compressed rows a lane of this shape spans, and the fewest any later verify of
@@ -2645,7 +2678,7 @@ static int ds4_try_fused_verify_step(
                                           kv_start, q, token_ids != nullptr,
                                           *hooks->capture_layer_ids, hybrid, vocab_split,
                                           std::move(key), nullptr, nullptr, false, engram_upload,
-                                          &vc.stage)) {
+                                          &vc.stage, hma_capture_req)) {
             fg->destroy(vc.backend, vc.peer_backend);
             ex->reset();
             vc.disabled = true;
@@ -3055,6 +3088,22 @@ static int ds4_try_fused_verify_step(
                                    ex->window_kv_rows.begin() + (i + 1) * per_layer);
             rows.score_dev[il].assign(ex->window_score_rows.begin() + i * per_layer,
                                       ex->window_score_rows.begin() + (i + 1) * per_layer);
+        }
+    }
+    if (hooks->hma_adapt_capture && hooks->hma_adapt_capture->on_layer &&
+        (int) ex->hma_sh_gu.size() == w.n_layer) {
+        std::vector<float> sh_buf, dr_buf;
+        for (int il = 0; il < w.n_layer; ++il) {
+            ggml_tensor * ts = ex->hma_sh_gu[(size_t) il];
+            ggml_tensor * td = ex->hma_dropped_out[(size_t) il];
+            if (!ts || !td) continue;
+            const int d_sh = (int) ts->ne[0];
+            const int d_em = (int) td->ne[0];
+            sh_buf.resize((size_t) d_sh * (size_t) q);
+            dr_buf.resize((size_t) d_em * (size_t) q);
+            ggml_backend_tensor_get(ts, sh_buf.data(), 0, sh_buf.size() * sizeof(float));
+            ggml_backend_tensor_get(td, dr_buf.data(), 0, dr_buf.size() * sizeof(float));
+            hooks->hma_adapt_capture->on_layer(il, q, sh_buf.data(), d_sh, dr_buf.data(), d_em);
         }
     }
     if (telemetry) {

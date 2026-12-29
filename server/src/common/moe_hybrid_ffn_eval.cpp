@@ -389,7 +389,7 @@ static MoeExpertComputeIpcMode parse_moe_expert_compute_ipc_mode() {
 // Returns the output tensor (or nullptr if no shared expert is present).
 static ggml_tensor * build_shared_expert_subgraph(
         ggml_context * ctx, const MoeLayerDesc & desc, ggml_tensor * inp,
-        float swiglu_clamp = 0.0f) {
+        float swiglu_clamp = 0.0f, ggml_tensor ** out_sh_gu = nullptr) {
     if (!desc.ffn_up_shexp || !desc.ffn_gate_shexp || !desc.ffn_down_shexp)
         return nullptr;
     ggml_tensor * sh_gate = apply_scale2(ctx,
@@ -397,6 +397,7 @@ static ggml_tensor * build_shared_expert_subgraph(
     ggml_tensor * sh_up = apply_scale2(ctx,
         ggml_mul_mat(ctx, desc.ffn_up_shexp, inp), desc.ffn_up_shexp_s);
     ggml_tensor * sh_gu = swiglu_maybe_clamped(ctx, sh_gate, sh_up, swiglu_clamp);
+    if (out_sh_gu) *out_sh_gu = sh_gu;
     ggml_tensor * shared = apply_scale2(ctx,
         ggml_mul_mat(ctx, desc.ffn_down_shexp, sh_gu), desc.ffn_down_shexp_s);
     if (desc.ffn_gate_inp_shexp) {
@@ -1200,7 +1201,8 @@ static ggml_tensor * build_moe_owner_join(
     }
 
     ggml_tensor * shared = include_shared
-        ? build_shared_expert_subgraph(ctx, desc, inp, cfg.swiglu_clamp)
+        ? build_shared_expert_subgraph(ctx, desc, inp, cfg.swiglu_clamp,
+                                       out.hma_capture_enable ? &out.hma_sh_gu : nullptr)
         : nullptr;
     if (shared) {
         if (out.overlap_owners) {
@@ -1494,7 +1496,41 @@ bool build_moe_hybrid_ffn_graph(
     // Shared rows keep their owners' ids as they are: the grouped products sort
     // the routes by expert themselves, and only the per-expert MoE kernel reads
     // the aligned encoding (LUCE_CUDA_MMVQ_MOE_ALIGN_SHARED_IDS).
-    if (n_tokens >= 2 && out.spec_root_mask != 0 && out.spec_budget > 0) {
+    MoeOwnerGraphSpec hma_dropped_owner{};
+    bool hma_has_dropped_owner = false;
+    const bool hma_active = (out.hma_theta_cold > 0.0f || out.hma_cap_base > 0 || out.hma_cap_per_tok > 0) &&
+                            n_tokens >= 1 && n_tokens <= 64 &&
+                            secondary_owner.available() && secondary_owner.local_ids && secondary_owner.masked_weights;
+    if (hma_active) {
+        const int cap = (out.hma_cap_base > 0 || out.hma_cap_per_tok > 0)
+            ? (out.hma_cap_base + out.hma_cap_per_tok * n_tokens) : 0;
+        ggml_tensor * orig_sel = secondary_owner.local_ids;
+        ggml_tensor * orig_w   = secondary_owner.masked_weights;
+        ggml_tensor * kept_sel = ggml_moe_spec_budget(ctx, orig_sel, orig_w, cap, out.hma_theta_cold, 1ULL, /*flags=*/1);
+        ggml_tensor * kept_w   = ggml_moe_spec_renorm(ctx, orig_sel, kept_sel, orig_w);
+        kept_w->op_params[1] = 1; // no_renorm: zero dropped weights without inflating surviving weights
+        if (secondary_owner.remap_nodes) {
+            secondary_owner.remap_nodes->push_back(kept_sel);
+            secondary_owner.remap_nodes->push_back(kept_w);
+        }
+        if (out.hma_capture_enable) {
+            // Offline adaptation ONLY: compute exact dropped cold-expert output on secondary GPU.
+            hma_dropped_owner = secondary_owner;
+            ggml_tensor * drop_sel = ggml_moe_spec_budget(ctx, orig_sel, orig_w, cap, out.hma_theta_cold, 1ULL, /*flags=*/3);
+            ggml_tensor * drop_w   = ggml_moe_spec_renorm(ctx, orig_sel, kept_sel, orig_w);
+            drop_w->op_params[1] = 2; // complement weights: ONLY dropped cold weights
+            if (secondary_owner.remap_nodes) {
+                secondary_owner.remap_nodes->push_back(drop_sel);
+                secondary_owner.remap_nodes->push_back(drop_w);
+            }
+            hma_dropped_owner.local_ids = drop_sel;
+            hma_dropped_owner.masked_weights = drop_w;
+            hma_dropped_owner.output = nullptr;
+            hma_has_dropped_owner = true;
+        }
+        secondary_owner.local_ids = kept_sel;
+        secondary_owner.masked_weights = kept_w;
+    } else if (n_tokens >= 2 && out.spec_root_mask != 0 && out.spec_budget > 0) {
         if (secondary_owner.available() && secondary_owner.local_ids && secondary_owner.masked_weights) {
             ggml_tensor * bn = nullptr;
             ggml_tensor * rn = nullptr;
@@ -1520,6 +1556,7 @@ bool build_moe_hybrid_ffn_graph(
         align_moe_owner_routes(ctx, n_tokens, primary_owner);
         align_moe_owner_routes(ctx, n_tokens, secondary_owner);
         align_moe_owner_routes(ctx, n_tokens, streamed_owner);
+        if (hma_has_dropped_owner) align_moe_owner_routes(ctx, n_tokens, hma_dropped_owner);
     }
     // LUCE_MOE_Q8_HANDOFF=1 (secondary owner on a GPU): the secondary owner gets
     // its input as the q8_1 rows its quantized matvecs read anyway, quantized
@@ -1563,6 +1600,14 @@ bool build_moe_hybrid_ffn_graph(
             ctx, cfg, desc, inp, n_tokens, canonical_route_join,
             allow_fused_combine, streamed_owner, /*input_on_owner=*/false, shared_rows)) {
         return false;
+    }
+    if (hma_has_dropped_owner) {
+        if (!build_moe_owner_branch(
+                ctx, cfg, desc, inp_secondary, n_tokens, canonical_route_join,
+                allow_fused_combine, hma_dropped_owner, /*input_on_owner=*/false, shared_rows)) {
+            return false;
+        }
+        out.hma_dropped_out = hma_dropped_owner.output;
     }
     // Streamed routes join the secondary partial on the device that holds
     // both the secondary stack and the slots.

@@ -175,6 +175,13 @@ struct MoeHybridGraphInputs {
     bool external_join = false;
     uint64_t spec_root_mask = 0;
     int      spec_budget    = 0;
+    // HMA cold-only gate + rank-fair batch-union cap (no renorm, works for n_tokens >= 1).
+    float    hma_theta_cold     = 0.0f;
+    int      hma_cap_base       = 0;
+    int      hma_cap_per_tok    = 0;
+    bool     hma_capture_enable = false;  // offline adaptation ONLY (0% serving overhead)
+    ggml_tensor * hma_sh_gu        = nullptr; // output: shared-expert SwiGLU activation [d_ff_sh, n_tokens]
+    ggml_tensor * hma_dropped_out  = nullptr; // output: exact dropped cold-expert output [n_embd, n_tokens]
     ggml_tensor * peer_raw = nullptr;
     // Input, set by the caller before building, with a schedule graph: the owners overlap (moe_overlap.h). The secondary
     // owner's sum is queued right after the routes, then the main owner's routed experts and shared expert, then the

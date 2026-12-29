@@ -100,6 +100,14 @@ public:
 
     bool init();
 
+    // HMA offline tools (PPL/KL evaluation + O(1)-VRAM Q8_0 shared-expert ridge adaptation).
+    bool run_hma_eval_ppl(const std::string & text_path, int max_tokens, int batch,
+                          const std::string & save_ref, const std::string & cmp_ref,
+                          const std::string & out_json);
+    bool run_hma_adapt(const std::string & calib_text, const std::string & hma_dir,
+                       int max_tokens, int verify_width, float min_alpha,
+                       bool update_manifest);
+
     // ModelBackend interface
     void print_ready_banner() const override;
     bool supports_images() const override { return image_capable_ && vision_ != nullptr; }
@@ -542,6 +550,7 @@ private:
     bool init_engram();
     bool load_routing_adjustments();
     bool apply_routing_adjustments();
+    bool apply_hma();
     bool upload_protected_routing();
     bool apply_expert_ownership(bool secondary_owner, int secondary_gpu, MoeHybridConfig & hybrid_cfg);
     void log_route_counts(const char * phase);

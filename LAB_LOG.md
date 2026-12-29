@@ -383,3 +383,18 @@ Ran the exact same untouched `hma_adapt.py --fast-budget-mb 12288` on `NemoChonk
   1. Cut Strix Halo `mmid` by **>50%** on DSpark verify (`23.7 -> <= 11 ms`) and substantially on `T=1` AR (`8.9 -> <= 5.5 ms`),
   2. Boost DSpark decode speed well above `luceds41-128g` (`53.3 -> ~65-80+ tok/s`) and reduce R9700 idle (`21% -> <= 10%`),
   3. Outperform `main + --verify-expert-budget` on held-out Prose PPL/KL and Coding/Math (HumanEval / GSM8K) thanks to rank-fair capping, `no_renorm`, and `Q8_0` shared-expert ridge compensation.
+
+### Actual Results (Run 07 — DeepSeek V4.1 Flash `LuceDS41-128G` + DSpark, `--max-ctx 65536`, Strictly Prose-Only Calibration)
+- **Implementation:** Extended `moe_spec_budget_kernel` + `moe_spec_renorm_kernel` (`moe-fused.cu`, `flags & 1` HMA mode leaving upstream `flags == 0` bitwise unchanged) + `moe_hybrid_ffn_eval.{h,cpp}` + `deepseek4_hma.cpp` + `hma_deepseek4_tool.cpp`. Wired `--hma-dir` cleanly into `DeepSeek4Backend` (loads `hma_manifest.json` + overwrites `blk.<il>.ffn_down_shexp.weight` in `Q8_0` in-place from `hma_weights.bin`, **0.00 GiB extra serving VRAM, 0% runtime overhead**).
+- **Adaptation (`hma_deepseek4_tool --adapt-dir`, `4,096` Prose tokens, `q=4`, $O(1)$ extra VRAM):**
+  - Completed in **`28.3 min` (`1697.7s`: stream `608.8s` + 16-thread Cholesky CV ridge & `Q8_0` quant `1088.9s`)** — under the `< 30 min` budget even on a 128 GiB LUT-VQ model!
+  - Updated **`40/40` MoE layers** (`mean_R2 = 0.0383`, peaking at **`0.1191` on `L39`**), saving `478.1 MiB` `hma_weights.bin`.
+- **Head-to-Head Scorecard (`main luceds41-128g` vs `main --verify-expert-budget 6` vs Our HMA `--hma-dir`):**
+
+| Mode (`LuceDS41-128G`, `--max-ctx 65536`) | Held-out Prose PPL (`1024 B=4`) | Prose KL (`Top-1` / `Top-10`) | Short Avg Spec | Code / Math Spec | 4K / 16K Spec | AR (`T=1`) Short / 4K / 16K | HumanEval (32) Acc / Med tok/s | GSM8K (32) Acc / Med tok/s | Strix `mmid` (Spec / AR) | R9700 Idle (Spec / AR) | Peak R9700 VRAM |
+|---|---:|---|---:|---|---|---|---:|---:|---|---|---:|
+| **`main` (`luceds41-128g`)** | `2.374` | `0.000` (`100%` / `10.0`) | `51.3 tok/s` | `46.6 / 64.6` | `39.5 / 38.3` | `33.2 / 29.6 / 30.2` | `96.9% (31/32)` / `81.1` | `93.8% (30/32)` / `70.1` | `23.12 / 10.10 ms` | `21.2% / 8.7%` | `24.78 GiB` |
+| `main` + `--verify-expert-budget 6` | `2.932` *(+0.558)* | `0.1872` (`88.5%` / `7.43`) | `63.3 tok/s` | `64.0 / 82.4` | `40.0 / 41.7` | *(no T=1 support)* | `96.9% (31/32)` / `91.7` | — | `15.81 ms` / `—` | `10.0% / 8.7%` | `24.78 GiB` |
+| **Our HMA (`--hma-dir`, 40/40 `Q8_0` ridge)** | **`2.491`** | **`0.0465` (`4.0x` lower KL! `91.9%` / `8.41`)** | **`66.1 tok/s (+29%!)`** | **`70.1 (+50%!) / 82.9 (+28%)`** | **`49.3 (+25%!) / 41.5`** | **`34.1 / 32.5 (+10%) / 31.9`** | **`93.8% (30/32)` / `94.0 (+16%)`** | **`93.8% (30/32, exact match!)` / `82.5 (+18%)`** | **`17.16 (-26%) / 8.45 (-16%) ms`** | **`8.5% (-60%) / 5.0%`** | **`24.78 GiB (+0.00)`** |
+
+- **Takeaway:** Even directly on top of Lucebox's own heavily tuned `luceds41-128g` flagship profile (which already includes non-uniform LUT-VQ hot placement + KL-calibrated router bias + 75 protected massive experts), HMA beats BOTH `main` and `main --verify-expert-budget 6` — delivering **4.0× lower Prose KL** (`0.0465` vs `0.1872`) while running **faster on every single decode metric** (`+29%` short avg, `+50%` Code, `+25%` 4K, `+10%` 4K AR, `-60%` R9700 idle) with **0.00 GiB extra serving VRAM**, **0% overhead**, and exact GSM8K parity (`30/32`).

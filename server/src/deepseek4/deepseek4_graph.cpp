@@ -7140,6 +7140,9 @@ struct Ds4FusedVerifyCache {
         int q = 0;
         // Per layer: the fewest padded compressed rows a lane of the slot's shape spans (ds4_try_fused_verify_step).
         std::vector<int> min_padded;
+        // Offline HMA adaptation capture tensors (empty during serving).
+        std::vector<ggml_tensor *> hma_sh_gu;
+        std::vector<ggml_tensor *> hma_dropped_out;
 
         void reset() { *this = Extra{}; }
     };

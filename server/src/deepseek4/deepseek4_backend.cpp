@@ -3724,7 +3724,7 @@ bool DeepSeek4Backend::init() {
 
     snap_backend_ = ggml_backend_init_by_name("cpu", nullptr);
 
-    if (!load_model() || !apply_routing_adjustments() || !init_engram()) {
+    if (!load_model() || !apply_routing_adjustments() || !apply_hma() || !init_engram()) {
         return false;
     }
     if (!validate_prefill_mode() || !validate_model_features()) {
@@ -5493,7 +5493,7 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
     if (want_target_model && parked_) {
         const bool loaded = load_model();
         clock.lap("model");
-        if (!loaded || !apply_routing_adjustments() || !init_engram()) {
+        if (!loaded || !apply_routing_adjustments() || !apply_hma() || !init_engram()) {
             std::fprintf(stderr, "[deepseek4] unpark: failed to restore target model\n");
             release_vision();
             free_deepseek4_weights(w_);

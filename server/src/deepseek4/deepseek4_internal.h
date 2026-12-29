@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "ggml.h"
@@ -402,6 +403,11 @@ struct DeepSeek4Weights {
     // GGUF is loaded; they are not model metadata.
     int  routed_expert_top_k  = 0;  // 0 = model default (n_expert_used)
     int  verify_expert_budget = 0;  // 0 = off; cross-batch MoE-Spec cap on verify batches
+    // HMA runtime routing policy (--hma-dir): cold-only gate + rank-fair cap (no renorm, T>=1).
+    bool               hma_enabled = false;
+    std::vector<float> hma_theta_cold;   // [n_layer]
+    std::vector<int>   hma_cap_base;     // [n_layer]
+    std::vector<int>   hma_cap_per_tok;  // [n_layer]
     // Routing adjustments loaded with the model (--ds4-router-bias,
     // --ds4-protected-experts), [n_layer * n_expert] each, empty when unused.
     // The delta is already added to every ffn_exp_probs_b; host routing
@@ -649,6 +655,7 @@ struct DeepSeek4BackendConfig {
     std::string  expert_placement_path;   // three-tier expert ownership (JSON)
     std::string  router_bias_path;        // f32 [n_layer][n_expert] selection bias delta
     std::string  protected_experts_path;  // {"layer": [expert ids]} (JSON)
+    std::string  hma_dir;                 // --hma-dir <dir>: HMA manifest + Q8_0 shared-expert overlay
     // Expert-parallel cluster rank (--cluster-*); size 0 = a single box.
     cluster::ClusterConfig cluster;
     std::vector<LoraAdapterSpec> loras;
@@ -1033,6 +1040,12 @@ struct Ds4VerifyHooks {
     bool                     prefer_argmax_only = false;     // skip logits D2H when available
     DeepSeek4SpecBoundaryCheckpoint * boundary_checkpoint_out = nullptr;
     Ds4VerifyWindowRows *    window_rows = nullptr;         // V4.1 tokenwise verify
+    // Offline HMA adaptation capture callback (null during serving -> 0% overhead).
+    struct HmaAdaptCapture {
+        std::function<void(int layer, int n_tok, const float * sh_gu, int d_sh,
+                           const float * dropped_out, int n_embd)> on_layer;
+    };
+    HmaAdaptCapture *        hma_adapt_capture = nullptr;
 };
 
 // True for a compressor state that is one pooled window of `ratio` rows

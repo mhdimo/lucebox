@@ -1183,9 +1183,56 @@ static __global__ void moe_spec_budget_kernel(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        (void) flags;
         int nu = 0;
         int kept = 0;
+        if (flags & 1) {
+            // HMA mode: cold-only confidence gate (theta_cold = pos_decay) + rank-fair batch-union cap.
+            // Never touches hot experts (already -1 in secondary_owner.local_ids).
+            const float theta_cold = pos_decay;
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int k = 0; k < n_used; ++k) {
+                    const int idx = t * n_used + k;
+                    const int32_t e = sh_e[idx];
+                    if (e < 0) continue;
+                    const float w = sh_w[idx];
+                    if (theta_cold > 0.0f && w < theta_cold) {
+                        sh_e[idx] = -1;
+                        continue;
+                    }
+                    int u = -1;
+                    for (int j = 0; j < nu; ++j) {
+                        if (sh_uid[j] == e) { u = j; break; }
+                    }
+                    if (u < 0) {
+                        u = nu++;
+                        sh_uid[u] = e;
+                        sh_uscore[u] = 0.0f;
+                        sh_ukeep[u] = 0;
+                    }
+                    // Rank-fair scoring across all verify tokens (+0.05 gentle tie-breaker for t==0).
+                    const float rank_bonus = (k == 0) ? 10.0f : ((k == 1) ? 2.0f : 0.0f);
+                    sh_uscore[u] += w + rank_bonus + ((t == 0) ? 0.05f : 0.0f);
+                }
+            }
+            sh_nu = nu;
+            if (max_experts <= 0 || nu <= max_experts) {
+                for (int j = 0; j < nu; ++j) sh_ukeep[j] = 1;
+            } else {
+                while (kept < max_experts) {
+                    int best_u = -1;
+                    float best_s = -1.0f;
+                    for (int j = 0; j < nu; ++j) {
+                        if (!sh_ukeep[j] && sh_uscore[j] > best_s) {
+                            best_s = sh_uscore[j];
+                            best_u = j;
+                        }
+                    }
+                    if (best_u < 0) break;
+                    sh_ukeep[best_u] = 1;
+                    ++kept;
+                }
+            }
+        } else {
         float pos_w = 1.0f;
         int draft_depth = 0;
         for (int t = 0; t < n_tokens; ++t) {
@@ -1249,26 +1296,31 @@ static __global__ void moe_spec_budget_kernel(
                 ++kept;
             }
         }
+        } // end else (!HMA)
     }
     __syncthreads();
 
     const int nu = sh_nu;
+    const bool want_dropped = (flags & 2) != 0;
     for (int idx = threadIdx.x; idx < np; idx += blockDim.x) {
         const int t = idx / n_used;
         const int k = idx % n_used;
+        const int32_t orig_e = sel[k + (int64_t) t * sel_ld];
         const int32_t e = sh_e[idx];
-        int32_t out_e = e;
+        bool keep = false;
         if (e >= 0) {
-            bool keep = false;
             for (int j = 0; j < nu; ++j) {
                 if (sh_uid[j] == e) {
                     keep = (sh_ukeep[j] != 0);
                     break;
                 }
             }
-            if (!keep) {
-                out_e = -1;
-            }
+        }
+        int32_t out_e;
+        if (want_dropped) {
+            out_e = (orig_e >= 0 && !keep) ? orig_e : -1;
+        } else {
+            out_e = keep ? e : -1;
         }
         dst[k + (int64_t) t * dst_ld] = out_e;
     }
@@ -1279,7 +1331,7 @@ static __global__ void moe_spec_renorm_kernel(
         const int32_t * __restrict__ kept_sel, const int64_t kept_ld,
         const float   * __restrict__ weights,  const int64_t w_ld,
         float         * __restrict__ dst,      const int64_t dst_ld,
-        const int n_used, const int n_tokens) {
+        const int n_used, const int n_tokens, const int mode_renorm) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_tokens) return;
     const int32_t * os = orig_sel + (int64_t) t * orig_ld;
@@ -1300,11 +1352,19 @@ static __global__ void moe_spec_renorm_kernel(
             kept_sum += wk;
         }
     }
+    if (mode_renorm == 2) {
+        // Complement weights for offline HMA adaptation: keep ONLY dropped cold weights.
+        for (int k = 0; k < n_used; ++k) {
+            const bool dropped = (os[k] >= 0 && ks[k] < 0);
+            d[k] = dropped ? w[k] : 0.0f;
+        }
+        return;
+    }
     if (!any_dropped) {
         for (int k = 0; k < n_used; ++k) d[k] = w[k];
         return;
     }
-    const float scale = (kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 0.0f;
+    const float scale = (mode_renorm == 1) ? 1.0f : ((kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 0.0f);
     for (int k = 0; k < n_used; ++k) {
         const bool dropped = (os[k] >= 0 && ks[k] < 0);
         d[k] = dropped ? 0.0f : (w[k] * scale);
@@ -1338,14 +1398,15 @@ void ggml_cuda_op_moe_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         const ggml_tensor * orig_sel = dst->src[0];
         const ggml_tensor * kept_sel = dst->src[1];
         const ggml_tensor * weights  = dst->src[2];
-        const int n_used   = (int) weights->ne[0];
-        const int n_tokens = (int) weights->ne[1];
+        const int n_used      = (int) weights->ne[0];
+        const int n_tokens    = (int) weights->ne[1];
+        const int mode_renorm = ggml_get_op_params_i32(dst, 1);
         moe_spec_renorm_kernel<<<(n_tokens + 63) / 64, 64, 0, ctx.stream()>>>(
             (const int32_t *) orig_sel->data, (int64_t) (orig_sel->nb[1] / sizeof(int32_t)),
             (const int32_t *) kept_sel->data, (int64_t) (kept_sel->nb[1] / sizeof(int32_t)),
             (const float   *) weights->data,  (int64_t) (weights->nb[1]  / sizeof(float)),
             (float         *) dst->data,      (int64_t) (dst->nb[1]      / sizeof(float)),
-            n_used, n_tokens);
+            n_used, n_tokens, mode_renorm);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

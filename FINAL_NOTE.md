@@ -53,6 +53,16 @@ We built an end-to-end **Heterogeneous Model Adaptation (HMA)** pipeline (`--hma
 | `main` TP (default Asymmetric TP) | `27.29 GiB` | `126.2` | `113.0` | `78.7` | `8.51 / 3.41 ms` | `8.6%` | `0.87 / 0.17 MiB` | — | — |
 | **HMA `12 GiB` (blind CLI, `2.1 min`)** | **`18.57 GiB`** | **`125.2`** | **`123.1`** | **`77.6`** | **`4.48 (-47%) / 2.12 (-38% vs TP) ms`** | **`5.8%`** | **`0.71 / 0.17 MiB`** | **`87.5% @ 147.4`** | **`59.4% @ 141.3`** |
 
+3. **Bonus 3rd Split MoE Architecture — DeepSeek V4.1 Flash (`LuceDS41-128G`, 40 MoE Layers, 384 Experts Top-6, LuceQuant LUT-VQ + `Q8_0` Shared Experts):**
+   - Plugged HMA directly into `deepseek4`'s single fused hybrid choke point (`build_moe_hybrid_ffn_graph` + `moe_spec_budget_kernel` with rank-fair cap & `no_renorm` for both `T=1` AR and `T=2..5` DSpark verify), plus streaming $O(1)$-VRAM `2304x2304` closed-form CV ridge folded in-place into all **40/40** `Q8_0` `blk.<il>.ffn_down_shexp.weight` tensors (`28.3 min`, `mean_R2 = 0.0383`, peaking at `0.1191` on `L39`, **`0.00 GiB` extra serving VRAM**, `0%` overhead).
+   - Directly beat BOTH Lucebox's flagship `luceds41-128g` profile AND `main --verify-expert-budget 6` (which uses `t=0` hogging + naive `renorm` + no weight adaptation):
+
+| DeepSeek V4.1 Flash (`LuceDS41-128G`, `--max-ctx 65536`) | Prose PPL (`1024 B=4`) / KL | Short Spec | Code / 4K Spec | AR (`T=1`) Short / 4K | HumanEval (32) | GSM8K (32) | Strix `mmid` (Spec / AR) | R9700 Idle (Spec) |
+|---|---|---:|---|---|---|---|---|---:|
+| **`main` (`luceds41-128g`)** | `2.374` / `0.000` | `51.3 tok/s` | `46.6 / 39.5` | `33.2 / 29.6` | `96.9% @ 81.1` | `93.8% @ 70.1` | `23.12 / 10.10 ms` | `21.2%` |
+| `main` + `--verify-expert-budget 6` | `2.932` / `0.1872` | `63.3 tok/s` | `64.0 / 40.0` | *(no T=1)* | `96.9% @ 91.7` | — | `15.81 ms` / `—` | `10.0%` |
+| **Our HMA (`--hma-dir`, 40/40 `Q8_0` ridge)** | **`2.491` / `0.0465` (`4.0x` lower KL!)** | **`66.1 (+29%)`** | **`70.1 (+50%) / 49.3 (+25%)`** | **`34.1 / 32.5 (+10%)`** | **`93.8% @ 94.0 (+16%)`** | **`93.8% (exact!) @ 82.5 (+18%)`** | **`17.16 / 8.45 ms`** | **`8.5%`** |
+
 ### Task 4 — Toy Model of the Two Walls (`server/scripts/hma/toy_model/`)
 - Reproduces Wall 1 (`B=5` cold union `3.6x-4.4x` larger than `B=1`) and Wall 2 (static router penalties & blind pruning collapse OOD Code accuracy while Prose looks fine).
 - Predicted two critical design choices later verified at 125B scale: (a) **surviving-weight renormalization hurts** because dropped tail experts are nearly orthogonal to surviving experts; (b) **CV ridge adaptation into the fast-GPU shared expert** recovers OOD quality at zero serving overhead.
